@@ -185,8 +185,9 @@ class Pipeline:
 
         job_dir = settings.work_dir / (self.job_id or case_number)
         if prepared is None:
-            self.step('case_lookup')
-            meta, body = SupremeCourtClient(settings).judgment(case_number)
+            self.step('law_config')
+            meta, body = SupremeCourtClient(settings, on_step=self.step).judgment(case_number)
+            self.step('law_save')
             encoded = body.encode()
             meta.raw['text_sha256'] = hashlib.sha256(encoded).hexdigest()
             job_dir.mkdir(parents=True, exist_ok=True)

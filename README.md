@@ -1,4 +1,4 @@
-# KoCaseImport 0.3.0
+# KoCaseImport 0.3.1
 
 헌법재판소와 대법원의 공식 판례를 한국어 위키문헌과 Wikimedia Commons로 가져오는 Toolforge용 Python 도구입니다. 웹 이용자는 Wikimedia OAuth2로 로그인하고 자신의 최근 작업과 간단한 처리 결과만 볼 수 있습니다.
 
@@ -34,7 +34,96 @@ toolforge envvars create LAW_OC
 
 목록 요청에는 `target=prec`, `type=JSON`, `org=400201`, `nb=사건번호`를 사용합니다. 일치하는 판례 일련번호 한 개를 `ID`로 전달해 상세 응답을 받습니다. 한 건으로 확정할 수 없거나 주문을 확인할 수 없으면 중단합니다. 검증용 전문은 최대 1 MiB입니다. Dry-run 후 게시할 때 파일의 SHA-256을 다시 검사합니다. 원문은 PDF와 동일하게 작업별 비공개 폴더에 보관하며 기본 보관 기간은 24시간입니다. 기록 삭제 시 함께 삭제합니다.
 
-### 0.2.11에서 업데이트
+### 0.3.1 · 법제처 API 연결 진단
+
+구버전의 **법제처 판례 API 응답 확인 필요**는 서버가 HTTP 200을 돌려준 다음 응답을 해석하거나 판례 목록을 확인하는 과정에서 발생했습니다. 이 문구만으로는 어느 요청이 실패했는지, 인증에 성공했는지 알 수 없습니다. 기존 작업에 저장된 오류는 바뀌지 않습니다.
+
+0.3.1은 목록과 본문을 구분하고 각 단계에서 JSON을 먼저 요청합니다. 응답을 해석하지 못하거나 예상한 항목 구조가 없으면 해당 요청만 XML로 한 번 더 시도합니다. 명확한 인증 거부·접속 차단·HTML 안내·빈 응답·통신 오류·사건 불일치에는 재시도하지 않습니다. XML에서도 법원명, 사건번호, 판례 일련번호 및 주문을 그대로 확인합니다. 한 건으로 확정되지 않으면 게시하지 않습니다.
+
+**업데이트 및 읽기 전용 점검**
+
+기존 Git 저장소에 0.3.1 폴더의 내용을 반영하고 아래 절차로 빌드하세요. 빌드 성공 후 웹서비스를 재시작하기 전에 새 이미지로 별도 점검을 실행할 수 있습니다. SSH 접속 후 `become kocaseimport`로 전환한 셸에서 실행하세요. 빌드 결과의 이미지 이름이 다르면 그 이름을 사용합니다.
+
+```bash
+job="kocase-law-$(date +%s)"
+toolforge jobs run "$job" --wait --image tool-kocaseimport/tool-kocaseimport:latest \
+  --command 'manage law-check'
+toolforge jobs logs "$job"
+```
+
+진단은 현재 Toolforge 환경변수의 `LAW_OC`로 [2021도3451](https://www.law.go.kr/LSW/precInfoP.do?precSeq=228541)을 조회합니다. DB, 보관 파일, 공용, 위키문헌을 변경하지 않습니다. API 호출 수에는 포함될 수 있습니다. 실패하면 종료 코드 1로 끝나므로 `Failed`가 떠도 다음 줄의 로그 명령을 실행하세요. 로그에는 요청 URL, OC, 원문을 출력하지 않습니다. 오류를 문의할 때는 단계, 대괄호 안의 코드, HTTP 상태만 전달하세요.
+
+| 진단 결과 | 다음 조치 |
+| --- | --- |
+| `[ok]` | 새 버전으로 재시작하고 웹에서 **대법원 · 국가법령정보센터 전문**을 선택해 새 Dry-run을 실행합니다. |
+| `law_config` | 도구 계정에 LAW_OC가 등록되었는지 확인합니다. |
+| `law_auth` | [IP 접속이력](https://open.law.go.kr/LSO/lab/ipErrorCheck.do)과 등록된 서버 정보, 해당 단계의 사용 승인을 확인합니다. |
+| `law_html`, `law_blocked`, `law_empty` | 웹페이지, 접속 제한 안내, 빈 응답을 구분합니다. 요청 시각과 단계를 기록하고 반복 시 공동활용 담당자에게 문의합니다. |
+| `law_rejected` | 법제처가 오류 안내를 보냈습니다. 해당 단계의 이용 승인과 호출 제한 여부를 확인합니다. |
+| `law_malformed`, `law_shape`, `law_fields`, `law_count`, `law_id` | 응답 문법·구조, 목록 항목·건수, 판례 일련번호를 확인하지 못했습니다. 단계와 오류 코드를 기록합니다. |
+| `lookup_http`, `lookup_timeout`, `lookup_connection`, `lookup_tls` | HTTP 상태, 응답 시간, 서버 연결 또는 인증서 확인 단계에서 중단됐습니다. |
+| `case_mismatch`, `law_incomplete` | 다른 사건이거나 주문을 포함한 판결문을 확인할 수 없습니다. 게시 전 원문을 대조하세요. |
+
+진단용 작업과 웹서비스는 별도 프로세스로 실행됩니다. 결과가 다르면 웹서비스도 같은 이미지와 환경변수를 사용하는지 확인하고 새 작업의 오류 단계와 비교하세요.
+
+<details>
+<summary>0.3.0에서 재빌드 없이 기존 JSON 응답만 점검하기</summary>
+
+기존 버전에 전문 조회 메뉴가 있을 때 사용합니다. Toolforge 도구 계정에서 아래 명령을 실행합니다.
+
+```bash
+toolforge webservice buildservice shell
+```
+
+열린 셸에 아래 블록을 마지막 `PY`까지 붙여 넣습니다. 조회 경로와 응답 종류만 출력합니다. OC를 명령문에 넣지 마세요. 별도 셸의 실행 환경은 기존 웹서비스와 다를 수 있습니다.
+
+```bash
+launcher python - <<'PY'
+import json
+from kocaseimport.config import settings
+from kocaseimport.errors import PublicJobError
+from kocaseimport.scourt import SupremeCourtClient
+
+class Probe(SupremeCourtClient):
+    def _fetch(self, url, params=None):
+        phase = 'list' if url.endswith('lawSearch.do') else 'detail'
+        print(phase, 'request')
+        raw = super()._fetch(url, params)
+        try:
+            doc = json.loads(raw)
+        except (ValueError, RecursionError):
+            prefix = raw.lstrip(b'\xef\xbb\xbf \r\n\t')[:80].lower()
+            kind = ('empty' if not raw.strip() else
+                    'HTML' if prefix.startswith((b'<!doctype html', b'<html', b'<head', b'<script')) else
+                    'XML-like' if prefix.startswith(b'<') else 'invalid-json')
+        else:
+            root = 'PrecSearch' if phase == 'list' else 'PrecService'
+            if not isinstance(doc, dict):
+                kind = 'unexpected-json'
+            elif isinstance(doc.get(root), dict):
+                kind = root
+            elif any(k in doc for k in ('result', 'msg', 'Law', 'error')):
+                kind = 'message-json'
+            else:
+                kind = 'unknown-json'
+        print(phase, 'HTTP 200', kind)
+        return raw
+
+try:
+    Probe(settings).judgment('2021도3451')
+    print('OK')
+except PublicJobError as exc:
+    print(exc.code, exc.context.get('http_status', ''))
+except Exception:
+    print('unexpected')
+PY
+```
+
+`list`는 목록 조회, `detail`은 본문 조회입니다. `PrecSearch`나 `PrecService`는 예상한 항목이 있었다는 뜻입니다. `message-json`은 API가 메시지를 담은 응답을 보냈다는 뜻입니다. 마지막 줄의 오류 코드도 함께 확인하세요. 점검 후 `exit`로 셸에서 나옵니다.
+
+</details>
+
+### 0.2.11 또는 0.3.0에서 업데이트
 
 저장소 루트에 새 버전의 내용을 반영한 다음 기존 도구 계정에서 빌드합니다. 아래 주소는 운영 중인 Git 저장소 주소로 바꿉니다.
 

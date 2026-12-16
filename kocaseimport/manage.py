@@ -12,6 +12,38 @@ from .config import settings
 from . import auth, database, migration, persistence
 
 
+def check_law():
+    """Run the same read-only lookup as the web worker. Print only allowlisted diagnostics."""
+    from .errors import PHASES, PublicJobError, describe_failure
+    from .scourt import SupremeCourtClient
+
+    step = 'law_config'
+
+    def progress(name):
+        nonlocal step
+        step = name
+        print(PHASES[name], flush=True)
+
+    client = SupremeCourtClient(settings, on_step=progress)
+    try:
+        client.judgment('2021도3451')
+    except PublicJobError as exc:
+        failure = describe_failure({'stage': step, 'code': exc.code, **exc.context})
+        print(f"[{failure['code']}] {failure['stage']} · {failure['title']}", flush=True)
+        for detail in failure['details']:
+            print(detail)
+        print(failure['action'])
+        return 1
+    except Exception:
+        # Never log raw exception text, request URLs, credentials or court data.
+        print(f"[unexpected] {PHASES[step]} 중 진단을 마치지 못했습니다.")
+        return 1
+    finally:
+        client.s.close()
+    print('[ok] 대법원 2021도3451 목록·본문 및 사건 일치 확인 완료')
+    return 0
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -22,11 +54,14 @@ def main():
     sub.add_parser('import').add_argument('archive')
     sub.add_parser('check')
     sub.add_parser('diagnose')
+    sub.add_parser('law-check', help='법제처 판례 목록과 본문을 읽기 전용으로 확인')
     for command in ('revoke-auth', 'rotate-auth-keys'):
         p = sub.add_parser(command)
         p.add_argument('--confirm', action='store_true', required=True)
         p.add_argument('--restored-backup', action='store_true')
     args = parser.parse_args()
+    if args.command == 'law-check':
+        return check_law()
     try:
         auth.validate_config()
         if settings.db_backend != 'mariadb':

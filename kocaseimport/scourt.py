@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import date
 from html import unescape
-import json
 import re
 import time
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -13,6 +12,7 @@ import requests
 
 from .ccourt import OfficialPDFClient
 from .errors import PublicJobError
+from .law_api import decode_response
 from .local_ocr import first_page_header
 from .models import CaseMetadata
 from .utils import SUPREME_NUMBER, clean_extracted_text, import_case
@@ -128,8 +128,9 @@ def _attachment(soup, case):
 
 
 class SupremeCourtClient(OfficialPDFClient):
-    def __init__(self, cfg):
+    def __init__(self, cfg, on_step=None):
         self.cfg = cfg
+        self.on_step = on_step or (lambda name: None)
         self.s = requests.Session()
         self.s.headers.update({'User-Agent': cfg.user_agent, 'Accept-Language': 'ko-KR,ko;q=0.9'})
 
@@ -210,17 +211,22 @@ class SupremeCourtClient(OfficialPDFClient):
                            raw={'source_edition': '대법원 판례속보'})
 
     def _law(self, method, root, **params):
-        data = self._fetch(LAW + method, {'OC': self.cfg.law_oc, 'target': 'prec',
-                                         'type': 'JSON', **params})
-        try:
-            result = json.loads(data)
-        except (ValueError, RecursionError):
-            raise PublicJobError(code='law_response') from None
-        if isinstance(result, dict) and '사용자 정보 검증에 실패' in str(result.get('result', '')):
-            raise PublicJobError(code='law_auth')
-        if not isinstance(result, dict) or not isinstance(result.get(root), dict):
-            raise PublicJobError(code='law_response')
-        return result[root]
+        phase = 'law_list' if root == 'PrecSearch' else 'law_detail'
+        first_error = None
+        for fmt in ('JSON', 'XML'):
+            self.on_step(phase + '_' + fmt.lower())
+            try:
+                data = self._fetch(LAW + method, {'OC': self.cfg.law_oc, 'target': 'prec',
+                                                 'type': fmt, **params})
+                return decode_response(data, root)
+            except PublicJobError as exc:
+                # Retry only an unreadable JSON format, never a rejection or identity mismatch.
+                if fmt == 'JSON' and exc.code in {'law_malformed', 'law_shape'}:
+                    first_error = exc.code
+                    continue
+                if first_error:
+                    exc.context['causes'] = [{'code': first_error}]
+                raise
 
     @staticmethod
     def _exact(item, case):
@@ -228,27 +234,34 @@ class SupremeCourtClient(OfficialPDFClient):
                 and str(item.get('법원종류코드', '400201')).strip() == '400201'
                 and case in _members(str(item.get('사건번호', ''))))
 
+    @staticmethod
+    def _document_id(item):
+        values = {str(item[key]).strip() for key in ('판례정보일련번호', '판례일련번호') if key in item}
+        if len(values) != 1 or not re.fullmatch(r'[0-9]{1,15}', next(iter(values))):
+            raise PublicJobError(code='law_id')
+        return values.pop()
+
     def judgment(self, case):
         if not self.cfg.law_oc:
             raise PublicJobError(code='law_config')
         result = self._law('lawSearch.do', 'PrecSearch', nb=case, org='400201', display=100, page=1)
-        rows = result.get('prec') or []
+        rows = result.get('prec')
+        if rows is None or rows == '':
+            rows = []
         if isinstance(rows, dict):
             rows = [rows]
-        if not isinstance(rows, list):
-            raise PublicJobError(code='law_response')
-        total = str(result.get('totalCnt', len(rows)))
-        if not total.isdecimal() or len(total) > 9 or int(total) > len(rows):
-            raise PublicJobError(code='law_response')
-        ids = {str(r.get('판례일련번호', '')).strip() for r in rows if self._exact(r, case)}
+        if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get('법원명')
+                                             or not r.get('사건번호') for r in rows):
+            raise PublicJobError(code='law_fields')
+        total = str(result.get('totalCnt', len(rows))).strip()
+        if not re.fullmatch(r'[0-9]{1,9}', total) or int(total) != len(rows):
+            raise PublicJobError(code='law_count')
+        ids = {self._document_id(r) for r in rows if self._exact(r, case)}
         if len(ids) != 1:
             raise PublicJobError(code='case_ambiguous' if ids else 'law_missing')
         doc_id = ids.pop()
-        if not re.fullmatch(r'[0-9]{1,15}', doc_id):
-            raise PublicJobError(code='law_response')
         item = self._law('lawService.do', 'PrecService', ID=doc_id)
-        got_id = item.get('판례정보일련번호', item.get('판례일련번호'))
-        if str(got_id).strip() != doc_id or not self._exact(item, case):
+        if self._document_id(item) != doc_id or not self._exact(item, case):
             raise PublicJobError(code='case_mismatch')
         raw = item.get('판례내용')
         if not isinstance(raw, str) or not raw.strip():

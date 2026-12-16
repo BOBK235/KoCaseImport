@@ -75,3 +75,40 @@ def test_law_exact_court_docket_and_verified_full_text():
         assert client._fetch.call_args_list[0].args[1]['org'] == '400201'
         assert client._fetch.call_args_list[0].args[1]['nb'] == CASE
         assert client._fetch.call_args.args[1]['ID'] == '123'
+
+
+def test_law_retries_only_unreadable_format_and_validates_xml():
+    steps = []
+    client = scourt.SupremeCourtClient(replace(settings, law_oc='private-demo'), on_step=steps.append)
+    listing = '''<PrecSearch><totalCnt>1</totalCnt><prec id="1"><법원명>대법원</법원명>
+        <사건번호>2021도3451</사건번호><판례일련번호>228541</판례일련번호></prec></PrecSearch>'''
+    body = '''<PrecService><판례정보일련번호>228541</판례정보일련번호><법원명>대법원</법원명>
+        <사건번호>2021도3451</사건번호><판례내용><![CDATA[【주 문】<br/>테스트]]></판례내용></PrecService>'''
+    client._fetch = Mock(side_effect=[b'{"PrecSearch":', listing.encode('cp949'), b'{}', body.encode()])
+    meta, text = client.judgment('2021도3451')
+    assert meta.doc_id == '228541' and text == '【주 문】\n테스트'
+    assert steps == ['law_list_json', 'law_list_xml', 'law_detail_json', 'law_detail_xml']
+    assert [call.args[1]['type'] for call in client._fetch.call_args_list] == ['JSON', 'XML', 'JSON', 'XML']
+    client._fetch = Mock(side_effect=[listing, body.replace('228541', '228542')])
+    with pytest.raises(PublicJobError) as error:
+        client.judgment('2021도3451')
+    assert error.value.code == 'case_mismatch' and client._fetch.call_count == 2
+
+
+def test_law_check_never_prints_secrets_or_retries_denials(monkeypatch, capsys):
+    from kocaseimport import manage
+    monkeypatch.setattr(manage, 'settings', replace(settings, law_oc='private-demo'))
+    for raw, code in [
+        ('<html>private-demo</html>', 'law_html'),
+        ('<html>Web Firewall private-demo</html>', 'law_blocked'),
+        ('<Response><msg>사용자 정보 검증에 실패하였습니다. private-demo</msg></Response>', 'law_auth'),
+        ('<!DOCTYPE test><PrecSearch/>', 'law_unsafe_xml'),
+        ('{"Law":"일치하는 판례가 없습니다."}', 'law_missing'),
+        ('{"PrecSearch":{"totalCnt":1}}', 'law_count'),
+    ]:
+        fetch = Mock(return_value=raw.encode())
+        monkeypatch.setattr(scourt.SupremeCourtClient, '_fetch', fetch)
+        assert manage.check_law() == 1
+        result = capsys.readouterr()
+        assert '[' + code + ']' in result.out and '판례 목록 조회' in result.out
+        assert 'private-demo' not in result.out + result.err and fetch.call_count == 1

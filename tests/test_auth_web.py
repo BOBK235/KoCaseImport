@@ -606,3 +606,21 @@ def test_law_text_download_and_publish_verified_dry_run(env, monkeypatch):
     assert '대한민국 대법원 판례' in text and '헌법재판소' not in text
     assert '<pages ' not in text and '{{틀}}' not in text and PREC_PAGE + '228541' in text
     assert '위키문헌 업로드 완료' in alice.get(url, base_url=BASE).text
+
+
+def test_law_detail_failure_shows_stage_without_raw_response(env, monkeypatch):
+    app, _, cfg = env
+    enable_publication(replace(cfg, law_oc='private-demo'), monkeypatch)
+    alice = app.test_client()
+    login(alice, 'alice')
+    job = enqueue(alice, case_number='2021도3451', source='law-text')
+    row = {'법원명': '대법원', '사건번호': '2021도3451', '판례일련번호': '228541'}
+    fetch = Mock(side_effect=[json.dumps({'PrecSearch': {'prec': row}}),
+                              '{"private-demo":', '<html>private-demo</html>'])
+    monkeypatch.setattr(pipeline.SupremeCourtClient, '_fetch', fetch)
+    worker.run_job(store.claim_next_job())
+    data = store.get_job(job)
+    page = alice.get('/jobs/' + job, base_url=BASE).text
+    assert data['error'] == 'law_html'
+    assert '법제처 판례 본문 재조회 (XML)' in page and '첫 JSON 요청' in page
+    assert 'private-demo' not in page + data['summary'] + data['log']
