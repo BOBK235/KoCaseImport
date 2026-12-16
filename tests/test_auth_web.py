@@ -597,7 +597,7 @@ def test_law_text_download_and_publish_verified_dry_run(env, monkeypatch):
     create_wiki.assert_not_called()
     assert alice.post(url + '/publish', data={'csrf': csrf(alice)}, base_url=BASE).status_code == 302
     worker.run_job(store.claim_next_job())
-    lookup.assert_called_once_with('2021도3451', case.source_page_url)
+    lookup.assert_called_once_with('2021도3451', case.source_page_url, court='대법원', decision_date='')
     assert create_wiki.call_count == 1 and create_wiki.call_args.args[0] == cfg.wikisource_api
     wiki.upload_file.assert_not_called()
     wiki.edit_page.assert_called_once()
@@ -624,3 +624,92 @@ def test_law_detail_failure_shows_stage_without_raw_response(env, monkeypatch):
     assert data['error'] == 'law_html'
     assert '법제처 판례 본문 재조회 (XML)' in page and '첫 JSON 요청' in page
     assert 'private-demo' not in page + data['summary'] + data['log']
+
+
+def test_auto_pdf_absent_uses_only_verified_text_and_resumes(env, monkeypatch):
+    from kocaseimport.errors import PublicJobError
+    app, _, cfg = env
+    enable_publication(replace(cfg, law_oc='test-only'), monkeypatch)
+    user = app.test_client()
+    login(user, 'alice')
+    row = {'법원명': '대법원', '사건번호': '2021도3451', '판례일련번호': '228541', '법원종류코드': ''}
+    fetch = Mock(side_effect=[json.dumps({'PrecSearch': {'prec': row}}),
+                              json.dumps({'PrecService': {**row, '판례내용': '【주 문】<br/>확인할 전문'}})])
+    monkeypatch.setattr(pipeline.SupremeCourtClient, '_fetch', fetch)
+    pdf = Mock(side_effect=PublicJobError(code='scourt_missing'))
+    monkeypatch.setattr(pipeline.SupremeCourtClient, 'pdf_candidates', pdf)
+    wiki = Mock()
+    create = Mock(return_value=wiki)
+    monkeypatch.setattr(pipeline, 'MediaWikiClient', create)
+    job = enqueue(user, case_number='2021도3451')
+    worker.run_job(store.claim_next_job())
+    url = '/jobs/' + job
+    page = user.get(url, base_url=BASE).text
+    assert '전문으로 전환' in page and '검증용 전문 내려받기' in page
+    assert fetch.call_count == 2 and pdf.call_count == 1 and not create.called
+    assert user.post(url + '/publish', data={'csrf': csrf(user)}, base_url=BASE).status_code == 302
+    worker.run_job(store.claim_next_job())
+    assert store.get_job(job)['status'] == 'done'
+    assert wiki.edit_page.call_args.args[0] == '초안:2021도3451'
+    assert not wiki.upload_file.called and fetch.call_count == 2 and pdf.call_count == 1
+    for mode, code in [('scourt', 'scourt_missing'), ('auto', 'lookup_timeout'), ('auto', 'case_mismatch')]:
+        pdf.side_effect = PublicJobError(code=code)
+        job = enqueue(user, case_number='2021도3451', source=mode)
+        worker.run_job(store.claim_next_job())
+        assert store.get_job(job)['error'] == code and fetch.call_count == 2
+
+
+def test_lower_court_selection_is_private_and_bound_to_source(env, monkeypatch):
+    app, _, cfg = env
+    enable_publication(replace(cfg, law_oc='test-only'), monkeypatch)
+    user, other = app.test_client(), app.test_client()
+    login(user, 'alice')
+    login(other, 'bob')
+    row = {'법원명': '서울고법', '사건번호': '2018나2004862', '판례일련번호': '213219',
+           '법원종류코드': '', '선고일자': '20180920', '사건명': '부당이득반환 청구의 소'}
+    rows = [row, {**row, '법원명': '부산고등법원', '판례일련번호': '800'}]
+    detail = {**row, '법원명': '서울고등법원', '법원종류코드': 400202, '판례내용': '【주 문】<br/>본문'}
+    fetch = Mock(side_effect=[json.dumps({'PrecSearch': {'totalCnt': 2, 'prec': rows}}),
+                              json.dumps({'PrecService': detail})])
+    monkeypatch.setattr(pipeline.SupremeCourtClient, '_fetch', fetch)
+    wiki = Mock()
+    wiki.get.return_value = {'query': {'pages': [{'missing': True}]}}
+    monkeypatch.setattr(pipeline, 'MediaWikiClient', Mock(return_value=wiki))
+    job = enqueue(user, case_number='2018나2004862')
+    worker.run_job(store.claim_next_job())
+    assert store.get_job(job)['status'] == 'choice' and fetch.call_args.args[1]['org'] == '400202'
+    url = '/jobs/' + job
+    choices = user.get(url, base_url=BASE).text
+    assert '서울고등법원' in choices and '부산고등법원' in choices and '2018-09-20' in choices
+    assert 'test-only' not in choices and not wiki.edit_page.called
+    for client, token, doc, status in [(other, csrf(other), '213219', 404),
+                                       (user, '', '213219', 400), (user, csrf(user), '1111', 409),
+                                       (user, csrf(user), '213219', 302), (user, csrf(user), '800', 302)]:
+        assert client.post(url + '/choose', data={'csrf': token, 'doc_id': doc}, base_url=BASE).status_code == status
+    worker.run_job(store.claim_next_job())
+    assert store.get_job(job)['status'] == 'done' and fetch.call_args.args[1]['ID'] == '213219'
+    assert store.quota_status('101')['prepare'] == 1
+    assert user.post(url + '/publish', data={'csrf': csrf(user)}, base_url=BASE).status_code == 302
+    worker.run_job(store.claim_next_job())
+    assert store.get_job(job)['status'] == 'done' and fetch.call_count == 2
+    title, text, _ = wiki.edit_page.call_args.args
+    assert title == '초안:서울고등법원 2018나2004862' and '[[분류:대한민국 고등법원 판례]]' in text
+    assert wiki.edit_page.call_args.kwargs['createonly'] and not wiki.upload_file.called
+    assert '서울고등법원 2018나2004862' in user.get('/', base_url=BASE).text
+
+
+def test_ccourt_auto_uses_detc_only_after_pdf_search(env, monkeypatch):
+    app, _, cfg = env
+    enable_publication(replace(cfg, law_oc='test-only'), monkeypatch)
+    user = app.test_client()
+    login(user, 'alice')
+    row = {'사건번호': '2016헌나1', '헌재결정례일련번호': '54153', '종국일자': '20170310'}
+    fetch = Mock(side_effect=[json.dumps({'DetcSearch': {'Detc': row}}),
+                              json.dumps({'DetcService': {**row, '전문': '[주 문]<br/>확인할 결정문'}})])
+    monkeypatch.setattr(pipeline.SupremeCourtClient, '_fetch', fetch)
+    monkeypatch.setattr(pipeline.CCourtClient, 'pdf_candidates', Mock(side_effect=ccourt.CCourtError(code='pdf_missing')))
+    job = enqueue(user, case_number='2016헌나1')
+    worker.run_job(store.claim_next_job())
+    assert store.get_job(job)['status'] == 'done'
+    assert [c.args[1]['target'] for c in fetch.call_args_list] == ['detc', 'detc']
+    assert 'detcSeq=54153' in user.get('/jobs/' + job, base_url=BASE).text

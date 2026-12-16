@@ -22,7 +22,7 @@ class AuditUnavailable(RuntimeError):
 
 
 ACTIONS = {
-    'job_requested': '사건 준비 요청', 'publication_requested': '후속 게시 요청',
+    'case_selected': '판례 선택', 'job_requested': '사건 준비 요청', 'publication_requested': '후속 게시 요청',
     'page_edit_requested': '쪽별 교정문 반영 요청',
     'job_finished': '작업 종료', 'delete_requested': '기록·파일 삭제 요청',
     'job_deleted': '기록·파일 삭제 완료', 'admin_view': '관리자 기록 열람',
@@ -125,7 +125,7 @@ def record(cfg, action, *, actor_id, actor_name='', job=None, state=''):
         'actor_name': _text(actor_name, 150), 'job_id': _text(job.get('id'), 12),
         'case_number': _text(job.get('case_number'), 40),
         'mode': ('live' if job.get('live') else 'dry_run') if job else '',
-        'state': state if state in {'pending', 'running', 'done', 'failed'} else '',
+        'state': state if state in {'pending', 'running', 'choice', 'done', 'failed'} else '',
     }
     with _locked(cfg) as root:
         files = _prune(cfg, root)

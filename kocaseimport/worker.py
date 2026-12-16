@@ -13,6 +13,7 @@ import uuid
 from pypdf.errors import PdfReadError, FileNotDecryptedError
 
 from .pipeline import Pipeline
+from .scourt import LawChoices
 from .auth import access_token, cleanup_auth, init_auth, AuthError
 from .store import claim_next_job, update_job, init_db, cleanup_records, _connect, get_job, fail_job, ResourceLimit
 from .errors import PublicJobError
@@ -114,14 +115,18 @@ def run_job(job):
             store.assert_execution(job['id'])
             return token
         provider()  # Disconnected/expired jobs cannot run under a shared account.
+        summary = json.loads(job.get('summary') or '{}')
         manifest = Pipeline(job["id"], token_provider=provider).run(
             job["case_number"],
             live=bool(job["live"]),
-            source=json.loads(job.get('summary') or '{}').get('source', 'auto'),
+            source=summary.get('source', 'auto'), court=summary.get('court', ''),
+            decision_date=summary.get('decision_date', ''), law_id=summary.get('law_id', ''),
             pdf_url_override=job.get("pdf_url_override", ""),
             prepared_manifest=job['payload'] if job.get('reuse_pdf') else None,
         )
         update_job(job["id"], status="done", step="complete", payload=manifest.to_dict())
+    except LawChoices as exc:
+        update_job(job['id'], status='choice', step='law_choice', payload={'choices': exc.choices})
     except (store.LeaseLost, database.DatabaseUnavailable):
         logging.error('job interrupted: storage or execution authority unavailable')
         return

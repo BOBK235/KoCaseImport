@@ -3,6 +3,24 @@
 {% block content %}<h1>{{ job.court }} {{ job.case_number }}</h1>
 {% include 'quota.html' %}
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if job.fallback %}<p>공식 PDF를 찾지 못해 국가법령정보센터 전문으로 전환했습니다.</p>{% endif %}
+{% if choices %}
+<section>
+<h2>가져올 판례 선택</h2>
+<p>같은 사건번호의 결과가 {{ choices|length }}건입니다. 법원과 선고일을 대조한 뒤 하나를 선택하세요. 접수 후 24시간 안에 선택할 수 있습니다.</p>
+<form method="post" action="{{ url_for('choose_case', job_id=job.id) }}">
+<input type="hidden" name="csrf" value="{{ identity.csrf }}">
+{% for row in choices %}
+<label><input type="radio" name="doc_id" value="{{ row.id }}" required>
+<strong>{{ row.court }}</strong> · {{ row.date or '날짜 미제공' }} · {{ row.name or '사건명 미제공' }}</label>
+<a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">원문 보기 ({{ row.id }})</a>
+{% endfor %}
+{% if job.dry_run %}<p><button type="submit">선택한 판례로 Dry-run 계속</button></p>
+{% elif live_enabled %}<p>선택한 판례를 내 계정으로 실제 게시합니다. 기존 초안을 덮어쓸 수 있습니다.</p>
+<button type="submit">선택한 판례를 위키문헌 초안에 게시</button>
+{% else %}<p>실제 게시가 비활성화되어 있습니다.</p>{% endif %}
+</form></section>
+{% endif %}
 {% if job.failure %}
 <section class="error" role="alert">
 <h2>{{ job.failure.title }}</h2>
@@ -13,7 +31,7 @@
 </section>
 {% endif %}
 <section><dl>
-<dt>사건 조회·확인</dt><dd>{{ job.case_status }}</dd>
+<dt>사건 조회·확인</dt><dd>{{ job.case_status }}{% if job.decision_date %} · {{ job.decision_date }}{% endif %}</dd>
 {% if job.text_only %}<dt>판례 전문</dt><dd>{{ job.pdf_status }}{% if text_available %}<br><a href="{{ url_for('job_text', job_id=job.id) }}" download>검증용 전문 내려받기</a>{% endif %}</dd>
 {% else %}<dt>PDF 다운로드</dt><dd>{{ job.pdf_status }}{% if job.page_count %} · {{ job.page_count }}쪽{% endif %}{% if pdf_available %}<br><a href="{{ url_for('job_pdf', job_id=job.id) }}" download>검증용 PDF 내려받기</a>{% endif %}</dd>
 {% endif %}<dt>원문 판본</dt><dd>{% if source_url %}<a href="{{ source_url }}" target="_blank" rel="noopener noreferrer">{{ job.edition }} 원문 보기</a>{% else %}{{ job.edition }}{% endif %}</dd>
@@ -34,7 +52,7 @@
 <section>
 <h2>확인한 {{ '판례 전문' if job.text_only else 'PDF' }} 게시</h2>
 {% if can_publish %}
-<p>{% if job.text_only %}확인한 판례 전문을 위키문헌 초안에 게시합니다.{% else %}이 작업에서 확인한 PDF로 공용 업로드와 위키문헌 초안 게시를 이어서 실행합니다.{% endif %} 기존 초안은 이번 내용으로 덮어씁니다. <strong>{{ identity.username }}</strong> 계정으로 실제 게시됩니다.</p>
+<p>{% if job.text_only %}확인한 판례 전문을 위키문헌 초안에 게시합니다.{% else %}이 작업에서 확인한 PDF로 공용 업로드와 위키문헌 초안 게시를 이어서 실행합니다.{% endif %} 기존 초안을 덮어씁니다. 하급심은 같은 원문으로 확인된 초안만 갱신합니다. <strong>{{ identity.username }}</strong> 계정으로 실제 게시됩니다.</p>
 <form method="post" action="{{ url_for('publish_job', job_id=job.id) }}">
 <input type="hidden" name="csrf" value="{{ identity.csrf }}">
 <button type="submit">{% if job.text_only %}내 계정으로 위키문헌 초안에 이어서 게시{% else %}내 계정으로 공용·위키문헌에 이어서 게시{% endif %}</button>

@@ -12,10 +12,11 @@ from .config import settings
 from . import auth, database, migration, persistence
 
 
-def check_law(direct=False):
+def check_law(direct=False, case_number=None):
     """Run the same read-only lookup as the web worker. Print only allowlisted diagnostics."""
     from .errors import PHASES, PublicJobError, describe_failure
     from .scourt import PREC_PAGE, SupremeCourtClient
+    from .utils import parse_case
 
     step = 'law_config'
 
@@ -34,6 +35,15 @@ def check_law(direct=False):
     client = SupremeCourtClient(settings, on_step=progress)
     example = PREC_PAGE + '228541'
     try:
+        if case_number is not None:
+            try:
+                number, _, court = parse_case(case_number, 'law-text')
+            except ValueError:
+                print('[invalid_case] 사건번호와 법원명을 확인하세요.')
+                return 1
+            meta, _ = client.judgment(number, court=court)
+            print(f"[ok] {meta.court.removeprefix('대한민국 ')} {number} 목록·본문 및 사건 일치 확인 완료")
+            return 0
         if direct:
             client.judgment('2021도3451', example)
             print('[detail_ok] 대법원 2021도3451 본문 및 사건 일치 확인 완료 · 목록은 점검하지 않았습니다.')
@@ -73,14 +83,16 @@ def main():
     sub.add_parser('check')
     sub.add_parser('diagnose')
     law_check = sub.add_parser('law-check', help='법제처 판례 목록과 본문을 읽기 전용으로 확인')
-    law_check.add_argument('--direct', action='store_true', help='예시 판례 일련번호로 본문만 확인')
+    check_mode = law_check.add_mutually_exclusive_group()
+    check_mode.add_argument('--direct', action='store_true', help='예시 판례 일련번호로 본문만 확인')
+    check_mode.add_argument('--case', help='예시 대신 지정한 사건을 조회합니다. 예시 입력은 서울고등법원2018나2004862')
     for command in ('revoke-auth', 'rotate-auth-keys'):
         p = sub.add_parser(command)
         p.add_argument('--confirm', action='store_true', required=True)
         p.add_argument('--restored-backup', action='store_true')
     args = parser.parse_args()
     if args.command == 'law-check':
-        return check_law(direct=args.direct)
+        return check_law(direct=args.direct, case_number=args.case)
     try:
         auth.validate_config()
         if settings.db_backend != 'mariadb':

@@ -6,6 +6,8 @@ from html import escape
 from typing import Any
 
 from .config import settings
+from .courts import CONSTITUTIONAL, SUPREME, canonical_court, court_category, document_url
+from .errors import PublicJobError
 from .mediawiki import MediaWikiClient, MediaWikiError
 from .models import CaseMetadata
 from .utils import pdf_wikitext
@@ -94,7 +96,9 @@ class WikisourceBuilder:
         return titles
 
     @staticmethod
-    def work_title(case_number):
+    def work_title(case_number, court=''):
+        if court and court not in (SUPREME, CONSTITUTIONAL):
+            return f'초안:{court} {case_number}'
         return f'초안:{case_number}'
 
     def create_main(self, meta: CaseMetadata, filename: str, page_count: int) -> str:
@@ -108,8 +112,13 @@ class WikisourceBuilder:
         return self._publish_draft(meta, text, show_source=True)
 
     def _publish_draft(self, meta, body, *, show_source=False):
-        title = self.work_title(meta.case_number)
-        court = meta.court.removeprefix('대한민국 ')
+        court = canonical_court(meta.court)
+        if not court:
+            raise PublicJobError(code='case_mismatch')
+        title = self.work_title(meta.case_number, court)
+        lower = court not in (SUPREME, CONSTITUTIONAL)
+        if lower and (not show_source or not meta.doc_id or meta.source_page_url != document_url(court, meta.doc_id)):
+            raise PublicJobError(code='case_mismatch')
         link = f'[{meta.source_page_url} 국가법령정보센터 원문]' if show_source else ''
 
         def value(text):
@@ -120,12 +129,12 @@ class WikisourceBuilder:
 
         year = meta.decision_date[:4] if re.match(r'^\d{4}-\d{2}-\d{2}$', meta.decision_date) else ''
         is_order = '결정' in meta.result or '결정문' in meta.raw.get('source_edition', '')
-        action = '자 결정' if court == '대법원' and is_order else '선고'
+        action = '자 결정' if court != CONSTITUTIONAL and is_order else '선고'
         description = f'{meta.decision_date} {action}. ' if meta.decision_date else ''
         description += '원문 판본: ' + meta.raw.get('source_edition', '결정문') + '.'
         text = (
             '{{머리말\n'
-            f'| 제목 = {value(meta.case_number)}\n'
+            f'| 제목 = {value(title.removeprefix("초안:"))}\n'
             '| 다른 표기 =\n'
             f'| 부제 = {value(meta.case_name)}\n'
             '| 부제 다른 표기 =\n'
@@ -139,12 +148,26 @@ class WikisourceBuilder:
             f'{link}'
             f'\n<!-- 원문: {escape(meta.source_page_url, quote=True)} -->\n'
             '\n== 라이선스 ==\n{{PD-South Korea-exempt}}\n\n'
-            f'[[분류:대한민국 {court} 판례]]\n'
+            f'[[분류:대한민국 {court_category(court)} 판례]]\n'
         )
-        self.client.edit_page(
-            title,
-            text,
-            f"{court} 판례 초안 게시 (KoCaseImport)",
-            createonly=False,
-        )
+        options = self._lower_draft_options(title, meta.source_page_url) if lower else {'createonly': False}
+        self.client.edit_page(title, text, f"{court} 판례 초안 게시 (KoCaseImport)", **options)
         return title
+
+    def _lower_draft_options(self, title, source_url):
+        # The same docket can occur in several courts and in multiple decisions.
+        # Never follow redirects or overwrite a revision we did not verify.
+        data = self.client.get({'action': 'query', 'prop': 'revisions', 'titles': title,
+                                'rvslots': 'main', 'rvprop': 'ids|content|contentmodel', 'rvlimit': 1})
+        try:
+            page, = data['query']['pages']
+            if page.get('missing'):
+                return {'createonly': True}
+            rev = page['revisions'][0]
+            slot = rev['slots']['main']
+            if (slot['contentmodel'] == 'wikitext' and type(rev['revid']) is int and rev['revid'] > 0
+                    and re.findall(r'^<!-- 원문: (.+?) -->$', slot['content'], re.M) == [source_url]):
+                return {'createonly': False, 'baserevid': rev['revid']}
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            pass
+        raise PublicJobError(code='draft_conflict')

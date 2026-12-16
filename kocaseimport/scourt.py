@@ -10,31 +10,32 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from bs4 import BeautifulSoup
 import requests
 
-from .ccourt import OfficialPDFClient
+from .ccourt import CCourtClient, OfficialPDFClient
+from .courts import (CONSTITUTIONAL, PREC_PAGE, SUPREME, canonical_court, document_url,
+                     law_document_id)
 from .errors import PublicJobError
 from .law_api import decode_response
 from .local_ocr import first_page_header
 from .models import CaseMetadata
-from .utils import SUPREME_NUMBER, clean_extracted_text, import_case
+from .utils import (LOWER_NUMBER, SUPREME_NUMBER, clean_extracted_text, court_matches,
+                    court_scope, import_case)
 
 COURT = '대한민국 대법원'
 NEWS = 'https://www.scourt.go.kr/portal/news/'
 DETAIL = NEWS + 'NewsViewAction.work?gubun=4&seqnum='
 LAW = 'https://www.law.go.kr/DRF/'
-PREC_PAGE = 'https://www.law.go.kr/LSW/precInfoP.do?precSeq='
 PDF_PATH = re.compile(r'/sjudge/[0-9]+_[0-9]+\.pdf', re.I)
 NEWS_PATHS = {'/portal/news/NewsViewAction.work', '/supreme/news/NewsViewAction2.work'}
 MAX_LOOKUP = 4 * 1024 * 1024
 DOCKET_TOKEN = re.compile(r'(?<![0-9])' + SUPREME_NUMBER.pattern + r'(?![0-9])')
 
 
-def law_document_id(url):
-    """Only extract the numeric precedent ID. Never fetch a user-supplied URL."""
-    match = re.fullmatch(
-        r'https://(?:www\.)?law\.go\.kr/(?:LSW/)?precInfoP\.do\?precSeq=([0-9]{1,15})(?:#[^\s]*)?',
-        url,
-    )
-    return match[1] if match else ''
+class LawChoices(PublicJobError):
+    """Multiple verified list rows. A web job waits for an explicit choice."""
+
+    def __init__(self, choices):
+        super().__init__(code='case_ambiguous')
+        self.choices = choices
 
 
 def official_source(url):
@@ -76,10 +77,10 @@ def _members(value):
         part = re.sub(r'(?:등|\((?:병합|본소|반소|본안|재심)\))+$', '', part)
         if previous and re.fullmatch(r'[0-9]{1,10}', part):
             part = previous + part
-        match = SUPREME_NUMBER.fullmatch(part)
+        match = SUPREME_NUMBER.fullmatch(part) or LOWER_NUMBER.fullmatch(part)
         if match:
             previous = match['year'] + match['kind']
-            yield import_case(part, 'scourt')[0]
+            yield import_case(part, 'law-text')[0]
         else:
             previous = ''
 
@@ -220,12 +221,13 @@ class SupremeCourtClient(OfficialPDFClient):
                            raw={'source_edition': '대법원 판례속보'})
 
     def _law(self, method, root, **params):
-        phase = 'law_list' if root == 'PrecSearch' else 'law_detail'
+        phase = 'law_list' if root.endswith('Search') else 'law_detail'
+        target = 'detc' if root.startswith('Detc') else 'prec'
         first_error = None
         for fmt in ('JSON', 'XML'):
             self.on_step(phase + '_' + fmt.lower())
             try:
-                data = self._fetch(LAW + method, {'OC': self.cfg.law_oc, 'target': 'prec',
+                data = self._fetch(LAW + method, {'OC': self.cfg.law_oc, 'target': target,
                                                  'type': fmt, **params})
                 return decode_response(data, root)
             except PublicJobError as exc:
@@ -238,69 +240,112 @@ class SupremeCourtClient(OfficialPDFClient):
                 raise
 
     @staticmethod
-    def _exact(item, case):
-        if not isinstance(item, dict) or str(item.get('법원명', '')).strip() != '대법원':
+    def _exact(item, case, court=''):
+        if not isinstance(item, dict):
             return False
-        # PrecSearch can return a blank code even when org=400201 was requested.
+        if court_scope(case) == CONSTITUTIONAL:
+            return (court in ('', CONSTITUTIONAL)
+                    and CCourtClient._same_case(str(item.get('사건번호', '')), case))
+        name = canonical_court(item.get('법원명'))
+        if not court_matches(case, name) or (court and name != court):
+            return False
+        # Both PrecSearch and PrecService can omit the court type code.
         code = item.get('법원종류코드')
-        if code is not None and str(code).strip() not in ('', '400201'):
+        expected = '400201' if name == SUPREME else '400202'
+        if code is not None and str(code).strip() not in ('', expected):
             return False
         return case in _members(str(item.get('사건번호', '')))
 
     @staticmethod
-    def _document_id(item):
-        values = {str(item[key]).strip() for key in ('판례정보일련번호', '판례일련번호') if key in item}
+    def _document_id(item, constitutional=False):
+        keys = ('헌재결정례일련번호',) if constitutional else ('판례정보일련번호', '판례일련번호')
+        values = {str(item[key]).strip() for key in keys if key in item}
         if len(values) != 1 or not re.fullmatch(r'[0-9]{1,15}', next(iter(values))):
             raise PublicJobError(code='law_id')
         return values.pop()
 
-    def _find_document_id(self, case):
-        result = self._law('lawSearch.do', 'PrecSearch', nb=case, org='400201', display=100, page=1)
-        rows = result.get('prec')
+    def _find_document(self, case, court):
+        scope = court_scope(case)
+        constitutional = scope == CONSTITUTIONAL
+        params = dict(nb=case.removesuffix('등'), display=100, page=1)
+        if not constitutional:
+            if court == SUPREME or scope == SUPREME:
+                params['org'] = '400201'
+            elif court or scope == 'lower':
+                params['org'] = '400202'
+        root = 'DetcSearch' if constitutional else 'PrecSearch'
+        result = self._law('lawSearch.do', root, **params)
+        count = str(result.get('totalCnt', '')).strip()
+        # Normally match aliases locally. Filter on the server only for oversized lists.
+        if (court and court not in (SUPREME, CONSTITUTIONAL)
+                and re.fullmatch(r'[0-9]{1,9}', count) and int(count) > 100):
+            result = self._law('lawSearch.do', root, curt=court, **params)
+        rows = result.get('detc' if constitutional else 'prec')
         if rows is None or rows == '':
             rows = []
         if isinstance(rows, dict):
             rows = [rows]
-        if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get('법원명')
-                                             or not r.get('사건번호') for r in rows):
+        if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get('사건번호')
+                                             or (not constitutional and not r.get('법원명')) for r in rows):
             raise PublicJobError(code='law_fields')
         total = str(result.get('totalCnt', len(rows))).strip()
-        if not re.fullmatch(r'[0-9]{1,9}', total) or int(total) != len(rows):
+        if not re.fullmatch(r'[0-9]{1,9}', total) or int(total) != len(rows) or len(rows) > 100:
             raise PublicJobError(code='law_count')
         if not rows:
             raise PublicJobError(code='law_missing')
-        ids = {self._document_id(r) for r in rows if self._exact(r, case)}
-        if not ids:
+        matches = {}
+        for row in rows:
+            # An unknown name must not turn two possible courts into one auto-selection.
+            if (not court and scope in ('lower', None) and not canonical_court(row.get('법원명'))
+                    and case in _members(str(row['사건번호']))):
+                raise PublicJobError(code='law_fields')
+            if not self._exact(row, case, court):
+                continue
+            doc_id = self._document_id(row, constitutional)
+            match = dict(id=doc_id, court=CONSTITUTIONAL if constitutional else canonical_court(row['법원명']),
+                         date=_date(row.get('종국일자' if constitutional else '선고일자')),
+                         name=' '.join(str(row.get('사건명') or '').split())[:120])
+            if doc_id in matches and matches[doc_id] != match:
+                raise PublicJobError(code='law_id')
+            matches[doc_id] = match
+        if not matches:
             raise PublicJobError(code='law_no_match')
-        if len(ids) > 1:
-            raise PublicJobError(code='case_ambiguous')
-        return ids.pop()
+        if len(matches) > 1:
+            raise LawChoices(list(matches.values()))
+        return next(iter(matches.values()))
 
-    def judgment(self, case, source_url=''):
+    def judgment(self, case, source_url='', *, court='', decision_date=''):
         if not self.cfg.law_oc:
             raise PublicJobError(code='law_config')
+        constitutional = court_scope(case) == CONSTITUTIONAL
         if source_url:
-            doc_id = law_document_id(source_url)
+            doc_id = law_document_id(source_url, constitutional)
             if not doc_id:
                 raise PublicJobError(code='law_address')
         else:
-            doc_id = self._find_document_id(case)
-        item = self._law('lawService.do', 'PrecService', ID=doc_id)
-        if self._document_id(item) != doc_id or not self._exact(item, case):
+            selected = self._find_document(case, court)
+            doc_id, court, decision_date = selected['id'], selected['court'], selected['date']
+        root = 'DetcService' if constitutional else 'PrecService'
+        item = self._law('lawService.do', root, ID=doc_id)
+        date = _date(item.get('종국일자' if constitutional else '선고일자'))
+        if (self._document_id(item, constitutional) != doc_id or not self._exact(item, case, court)
+                or (decision_date and date != decision_date)):
             raise PublicJobError(code='case_mismatch')
-        raw = item.get('판례내용')
+        court = CONSTITUTIONAL if constitutional else canonical_court(item['법원명'])
+        raw = item.get('전문' if constitutional else '판례내용')
         if not isinstance(raw, str) or not raw.strip():
             raise PublicJobError(code='law_incomplete')
         # Preserve literal angle brackets in citations. Decode only known line markup.
         text = clean_extracted_text(unescape(re.sub(r'<br\s*/?>|</?p\s*>', '\n', raw, flags=re.I)))
-        order = re.search(r'【\s*주\s*문\s*】|(?:^|\n)\s*주\s*문\s*\n', text)
+        order = re.search(r'[【〖\[]\s*주\s*문\s*[】〗\]]|(?:^|\n)\s*주\s*문\s*\n', text)
         if not order or not text[order.end():].strip():
             raise PublicJobError(code='law_incomplete')
         if len(text.encode()) > self.cfg.max_law_text_bytes:
             raise PublicJobError(code='resource_limit')
+        edition = '국가법령정보센터 헌재결정례 전문' if constitutional else '국가법령정보센터 판례 전문'
         metadata = CaseMetadata(case, case_name=str(item.get('사건명') or '').strip()[:180],
-                                decision_date=_date(item.get('선고일자')), court=COURT,
-                                result=str(item.get('판결유형') or '')[:30],
-                                source_page_url=PREC_PAGE + doc_id, doc_id=doc_id,
-                                raw={'source_edition': '국가법령정보센터 판례 전문'})
+                                decision_date=date, court='대한민국 ' + court,
+                                result='결정' if constitutional else str(item.get('판결유형') or '')[:30],
+                                source_page_url=document_url(court, doc_id), doc_id=doc_id,
+                                raw={'source_edition': edition})
         return metadata, text

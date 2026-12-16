@@ -17,7 +17,7 @@ def _check_message(message):
         raise PublicJobError(code='law_blocked')
     if '필수입력요소검증에실패' in text or '필수입력값이존재하지않' in text:
         raise PublicJobError(code='law_required')
-    if '일치하는판례가없' in text or '검색결과가없' in text:
+    if any(term in text for term in ('일치하는판례가없', '일치하는헌재결정례가없', '검색결과가없')):
         raise PublicJobError(code='law_missing')
 
 
@@ -28,7 +28,8 @@ def _check_envelope(data):
                 if isinstance(data.get(k), str) and data[k].strip()]
     if messages:
         _check_message(' '.join(messages))
-        if not any(k in data for k in ('PrecSearch', 'PrecService', 'prec', 'totalCnt', '판례내용')):
+        if not any(k in data for k in ('PrecSearch', 'PrecService', 'prec', 'DetcSearch', 'DetcService',
+                                                'detc', 'Detc', 'totalCnt', '판례내용', '전문')):
             raise PublicJobError(code='law_rejected')
 
 
@@ -39,7 +40,7 @@ def _xml_fields(node):
             raise PublicJobError(code='law_shape')
         # DRF returns either CDATA containing escaped line markup or actual break tags.
         if len(child):
-            if child.tag != '판례내용' or any(c.tag.lower() != 'br' or len(c) or c.text for c in child):
+            if child.tag not in {'판례내용', '전문'} or any(c.tag.lower() != 'br' or len(c) or c.text for c in child):
                 raise PublicJobError(code='law_shape')
             result[child.tag] = (child.text or '') + ''.join('\n' + (c.tail or '') for c in child)
         else:
@@ -61,11 +62,13 @@ def _xml(text, root):
         _check_message(' '.join(node.itertext()))
         _check_envelope({child.tag: child.text for child in node})
         raise PublicJobError(code='law_shape')
-    if root == 'PrecService':
+    if root.endswith('Service'):
         return _xml_fields(node)
-    values = {c.tag: c.text or '' for c in node if c.tag != 'prec'}
-    if node.find('prec') is not None:
-        values['prec'] = [_xml_fields(c) for c in node.findall('prec')]
+    tag = 'prec' if root == 'PrecSearch' else 'detc'
+    values = {c.tag: c.text or '' for c in node if c.tag.lower() != tag}
+    rows = [_xml_fields(c) for c in node if c.tag.lower() == tag]
+    if rows:
+        values[tag] = rows
     return values
 
 
@@ -95,9 +98,14 @@ def decode_response(data, root):
         _check_envelope(envelope)
         value = envelope.get(root)
     _check_envelope(value)
-    if root == 'PrecSearch':
-        if 'prec' not in value and 'totalCnt' not in value:
+    if root.endswith('Search'):
+        tag = 'prec' if root == 'PrecSearch' else 'detc'
+        if tag == 'detc' and 'Detc' in value:
+            if tag in value:
+                raise PublicJobError(code='law_shape')
+            value[tag] = value.pop('Detc')
+        if tag not in value and 'totalCnt' not in value:
             raise PublicJobError(code='law_shape')
-    elif '사건번호' not in value or '법원명' not in value:
+    elif '사건번호' not in value or (root == 'PrecService' and '법원명' not in value):
         raise PublicJobError(code='law_shape')
     return value

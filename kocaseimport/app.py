@@ -11,9 +11,10 @@ from .config import settings
 from . import auth, audit, history, database, page_review
 from .mediawiki import MediaWikiClient, MediaWikiError
 from .store import (ResourceLimit, admin_recent_jobs, create_job, get_job, init_db, list_jobs,
-                    prepared_source, public_job, queue_publication, quota_status)
-from .utils import import_case, resolve_job_pdf, resolve_job_text, wiki_page_url
-from .scourt import PREC_PAGE, law_document_id, official_source
+                    prepared_source, public_job, queue_choice, queue_publication, quota_status)
+from .utils import parse_case, import_case, resolve_job_pdf, resolve_job_text, wiki_page_url
+from .courts import CONSTITUTIONAL, COURT_NAMES, canonical_court, document_url, law_document_id
+from .scourt import official_source
 
 
 def create_app() -> Flask:
@@ -86,10 +87,15 @@ def create_app() -> Flask:
         case = job['payload'].get('case') or {}
         source_url = official_source(case.get('source_page_url') or '')
         doc_id = str(case.get('doc_id', ''))
-        if text_available and doc_id.isascii() and doc_id.isdecimal():
-            source_url = PREC_PAGE + doc_id
+        if text_available:
+            source_url = document_url(canonical_court(case.get('court')), doc_id)
+        choices = []
+        if job['status'] == 'choice':
+            for row in job['payload'].get('choices', []):
+                choices.append(dict(id=row['id'], court=row['court'], date=row['date'], name=row['name'],
+                                    url=document_url(row['court'], row['id'])))
         return render_template(
-            'job.html', job=public_job(job), identity=g.identity, error=error,
+            'job.html', job=public_job(job), choices=choices, identity=g.identity, error=error,
             pdf_available=pdf_available, text_available=text_available, source_url=source_url,
             live_enabled=settings.live_edits,
             completed_dry_run=completed_dry_run,
@@ -103,7 +109,7 @@ def create_app() -> Flask:
             session['csrf'] = secrets.token_urlsafe(32)
             g.identity['csrf'] = session['csrf']
         jobs = [public_job(j) for j in list_jobs(owner)] if owner else []
-        return render_template('index.html', jobs=jobs, identity=g.identity,
+        return render_template('index.html', jobs=jobs, identity=g.identity, courts=COURT_NAMES,
                                live_enabled=settings.live_edits, law_enabled=bool(settings.law_oc), error=error,
                                quota=quota_status(owner) if owner else None)
 
@@ -152,9 +158,11 @@ def create_app() -> Flask:
         try:
             if len(request.form.get('case_number', '')) > 40:
                 raise ValueError('case number too long')
-            case_number, source = import_case(request.form.get('case_number', ''), request.form.get('source', 'auto'))
+            requested = request.form.get('source', 'auto')
+            case_number, source, court = parse_case(request.form.get('case_number', ''), requested,
+                                                    request.form.get('court', ''))
         except ValueError:
-            return home('사건번호와 원문 선택을 확인해 주세요. 예: 97헌가12, 2023다240299, 2021도3451'), 400
+            return home('사건번호, 법원명과 원문 선택을 확인해 주세요. 예: 97헌가12, 2021도3451, 서울고등법원 2018나2004862'), 400
         live = request.form.get('live') == '1'
         if live and not settings.live_edits:
             return home('현재는 Dry-run만 사용할 수 있습니다.'), 400
@@ -166,6 +174,8 @@ def create_app() -> Flask:
         pdf_url = request.form.get('pdf_url', '').strip()
         if len(pdf_url) > 4096:
             abort(400)
+        if requested == 'auto' and pdf_url and law_document_id(pdf_url, court == CONSTITUTIONAL):
+            source = 'law-text'
         if source == 'scourt' and pdf_url:
             pdf_url = official_source(pdf_url)
             if not pdf_url:
@@ -174,12 +184,15 @@ def create_app() -> Flask:
             if not settings.law_oc:
                 return home('전문 조회에는 LAW_OC 설정이 필요합니다.'), 400
             if pdf_url:
-                doc_id = law_document_id(pdf_url)
+                doc_id = law_document_id(pdf_url, court == CONSTITUTIONAL)
                 if not doc_id:
-                    return home('국가법령정보센터 판례 주소를 확인하세요. 예: ' + PREC_PAGE + '228541'), 400
-                pdf_url = PREC_PAGE + doc_id
+                    return home('국가법령정보센터에서 판례는 precSeq, 헌재결정례는 detcSeq가 포함된 원문 주소를 입력하세요.'), 400
+                pdf_url = document_url(court, doc_id)
+        elif requested == 'auto' and not pdf_url:
+            # Do not lose the user's automatic fallback preference in the worker queue.
+            source = 'auto'
         try:
-            job_id = create_job(case_number, live=live, pdf_url_override=pdf_url, source=source,
+            job_id = create_job(case_number, live=live, pdf_url_override=pdf_url, source=source, court=court,
                                owner_id=g.identity['owner_id'], auth_id=g.identity['auth_id'],
                                owner_name=g.identity['username'])
         except ResourceLimit as e:
@@ -189,6 +202,23 @@ def create_app() -> Flask:
     @app.get('/jobs/<job_id>')
     def job_detail(job_id):
         return render_job(owned_job(job_id))
+
+    @app.post('/jobs/<job_id>/choose')
+    def choose_case(job_id):
+        job = owned_job(job_id)
+        csrf()
+        if job['status'] != 'choice':
+            return redirect(url_for('job_detail', job_id=job_id))
+        auth.access_token(g.identity['auth_id'], g.identity['owner_id'])
+        try:
+            queued = queue_choice(job_id, request.form.get('doc_id', ''), owner_id=g.identity['owner_id'],
+                                  auth_id=g.identity['auth_id'], owner_name=g.identity['username'])
+        except ResourceLimit as e:
+            html, status = render_job(job, str(e), 429)
+            return html, status, {'Retry-After': str(e.retry_after)}
+        if not queued:
+            return render_job(job, '선택이 유효하지 않거나 만료됐습니다. 판례를 다시 조회하세요.', 409)
+        return redirect(url_for('job_detail', job_id=job_id))
 
     @app.post('/jobs/<job_id>/publish')
     def publish_job(job_id):

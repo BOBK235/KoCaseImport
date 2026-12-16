@@ -12,7 +12,8 @@ from typing import Any
 
 from .config import settings
 from . import audit, database
-from .utils import wiki_page_url
+from .courts import canonical_court, document_url
+from .utils import court_matches, wiki_page_url
 from .errors import failure_record, describe_failure
 
 SCHEMA = """
@@ -185,7 +186,7 @@ def init_db() -> None:
 
 
 def create_job(case_number: str, live: bool, pdf_url_override: str = "", *, owner_id: str, auth_id: str,
-               owner_name: str = '', source: str = 'auto') -> str:
+               owner_name: str = '', source: str = 'auto', court: str = '') -> str:
     if not owner_id or not auth_id:
         raise ValueError("인증된 작업 소유자가 필요합니다.")
     job_id = uuid.uuid4().hex[:12]
@@ -201,11 +202,43 @@ def create_job(case_number: str, live: bool, pdf_url_override: str = "", *, owne
         con.execute(
             "INSERT INTO jobs(id,case_number,status,step,live,pdf_url_override,created_at,updated_at,owner_id,auth_id,summary) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (job_id, case_number, "pending", "queued", int(live), pdf_url_override, now, now,
-             owner_id, auth_id, json.dumps({"dry_run": not live, "source": source})),
+             owner_id, auth_id, json.dumps({"dry_run": not live, "source": source, "court": court})),
         )
         audit.record(settings, 'job_requested', actor_id=owner_id, actor_name=owner_name,
                      job={'id': job_id, 'case_number': case_number, 'live': live}, state='pending')
     return job_id
+
+
+def queue_choice(job_id, doc_id, *, owner_id, auth_id, owner_name):
+    """Resume the same admission once using only server-retained list candidates."""
+    if not owner_id or not auth_id or not doc_id:
+        return False
+    with _connect() as con:
+        con.begin()
+        row = con.execute("SELECT * FROM jobs WHERE id=? AND owner_id=?", (job_id, owner_id)).fetchone()
+        if not row or row['status'] != 'choice' or (row['live'] and not settings.live_edits):
+            return False
+        now = con.now()
+        if now - row['created_at'] >= min(settings.quota_window, settings.job_retention):
+            return False
+        summary = json.loads(row['summary'])
+        choices = json.loads(row['payload']).get('choices', [])
+        picked = next((c for c in choices if c['id'] == doc_id), None)
+        if not picked or summary.get('source') != 'law-text':
+            return False
+        court = canonical_court(picked['court'])
+        url = document_url(court, doc_id)
+        if (not url or not court_matches(row['case_number'], court)
+                or summary.get('court') not in ('', None, court)):
+            return False
+        _check_queue(con, owner_id)
+        summary.update(court=court, decision_date=picked['date'], law_id=doc_id)
+        con.execute("UPDATE jobs SET status='pending',step='queued',auth_id=?,pdf_url_override=?,"
+                    "summary=?,payload='{}',updated_at=?,worker_id=NULL WHERE id=? AND status='choice'",
+                    (auth_id, url, json.dumps(summary, ensure_ascii=False), now, job_id))
+        audit.record(settings, 'case_selected', actor_id=owner_id, actor_name=owner_name,
+                     job=dict(row), state='pending')
+    return True
 
 
 def prepared_source(summary, payload):
@@ -294,6 +327,8 @@ def cleanup_records():
         con.begin()
         now = con.now()
         con.bounded_delete('admissions', 'created_at<=?', (now-settings.quota_window,), 500)
+        con.bounded_delete('jobs', "status='choice' AND created_at<=?",
+                           (now-min(settings.quota_window, settings.job_retention),), 100)
         con.bounded_delete('jobs', "status IN ('done','failed') AND updated_at<=?", (now-settings.job_retention,), 100)
 
 
@@ -334,7 +369,7 @@ def append_log(job_id: str, message: str) -> None:
 
 
 def update_summary(job_id: str, **fields) -> None:
-    allowed = {"case_confirmed", "source", "text_ready", "pdf_downloaded", "page_count", "pdf_filename", "edition", "dry_run",
+    allowed = {"case_confirmed", "source", "court", "decision_date", "law_id", "fallback", "text_ready", "pdf_downloaded", "page_count", "pdf_filename", "edition", "dry_run",
                "commons_title", "commons_reused", "wikisource_title"}
     with _connect() as con:
         con.begin()
@@ -402,9 +437,19 @@ def public_job(job: dict) -> dict:
         pdf = '전문 수신 완료' if data.get('text_ready') else ('완료되지 않음' if status == 'failed' else '전문 조회 중')
         if data.get('pdf_expired'):
             pdf += ' · 보관 기간 만료'
-    court = '대법원' if data.get('source') in {'scourt', 'law-text'} else '헌법재판소'
+    if status == 'choice':
+        case, pdf = '판례 선택 필요', '선택 대기 중'
+        if not dry_run:
+            waiting = '선택 대기 중'
+    court = canonical_court(data.get('court'))
+    if not court:
+        if data.get('source') == 'law-text':
+            court = canonical_court((payload.get('case') or {}).get('court')) or '법원'
+        else:
+            court = '헌법재판소' if '헌' in job['case_number'] else '대법원'
     return {"id": job["id"], "case_number": job["case_number"], "case_status": case,
-            "court": court, "text_only": text_only,
+            "court": court, "text_only": text_only, "fallback": bool(data.get('fallback')),
+            "decision_date": data.get('decision_date', ''),
             "pdf_status": pdf, "page_count": data.get("page_count"),
             "edition": data.get("edition") or "확인 전",
             "dry_run": dry_run,
@@ -413,7 +458,7 @@ def public_job(job: dict) -> dict:
             "wikisource_status": '위키문헌 업로드 완료' if wikisource_title else ('처리 중' if status == 'running' and (commons_title or (text_only and job['step'] == 'main_page')) else waiting),
             "wikisource_url": wiki_page_url(settings.wikisource_api, wikisource_title) if wikisource_title else '',
             "failure": failure,
-            "refresh": status in {"pending", "running"}, "can_delete": status in {'done', 'failed'}}
+            "refresh": status in {"pending", "running"}, "can_delete": status in {'done', 'failed', 'choice'}}
 
 
 def admin_recent_jobs(limit=100):

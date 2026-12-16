@@ -30,7 +30,7 @@ def _selection(con, ids, owner_id):
     ).fetchall()
     if len(rows) != len(ids):
         raise HistoryError('선택한 작업을 찾을 수 없습니다. 목록을 새로 고쳐 주세요.', 404)
-    if any(row['status'] not in {'done', 'failed'} for row in rows):
+    if any(row['status'] not in {'done', 'failed', 'choice'} for row in rows):
         raise HistoryError('대기·실행 중인 작업은 삭제할 수 없습니다. 작업이 끝난 뒤 다시 선택해 주세요.', 409)
     return [dict(row) for row in rows]
 

@@ -19,7 +19,10 @@ def test_case_and_official_sources():
     assert import_case('1995다1234') == ('95다1234', 'scourt')
     assert import_case('2021도3451', 'law-text') == ('2021도3451', 'law-text')
     assert import_case('97헌가12') == ('97헌가12', 'ccourt')
-    for case, source in [('2023가단12', 'scourt'), (CASE, 'ccourt'), ('2016헌나1', 'law-text')]:
+    assert import_case('2016헌나1', 'law-text') == ('2016헌나1', 'law-text')
+    assert import_case('서울고법 2018나2004862') == ('2018나2004862', 'law-text')
+    assert import_case('2019가합501367') == ('2019가합501367', 'law-text')
+    for case, source in [('2023가단12', 'scourt'), (CASE, 'ccourt'), ('2016헌나1', 'scourt')]:
         with pytest.raises(ValueError):
             import_case(case, source)
     assert scourt.official_source(PDF + '#page=1') == PDF
