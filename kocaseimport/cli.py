@@ -7,12 +7,21 @@ from .pipeline import Pipeline
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="헌법재판소 결정문을 Commons/한국어 위키문헌으로 가져옵니다.")
+    p = argparse.ArgumentParser(description="헌법재판소·대법원 판례를 가져옵니다.")
     p.add_argument("case_number")
     p.add_argument("--live", action="store_true", help="실제 Wikimedia 업로드/편집 수행")
-    p.add_argument("--pdf-url", default="", help="헌법재판소 공식 PDF URL 수동 보정")
+    p.add_argument("--source", choices=("auto", "ccourt", "scourt", "law-text"), default="auto",
+                   help="공식 PDF 자동 선택, 헌법재판소, 대법원 판례속보 또는 국가법령정보센터 전문")
+    p.add_argument("--pdf-url", default="", help="공식 PDF 주소 또는 대법원 판례속보 상세 주소")
     args = p.parse_args()
-    manifest = Pipeline().run(args.case_number, live=args.live, pdf_url_override=args.pdf_url)
+    from .errors import PublicJobError, describe_failure
+    try:
+        manifest = Pipeline().run(args.case_number, live=args.live, pdf_url_override=args.pdf_url, source=args.source)
+    except PublicJobError as error:
+        failure = describe_failure({'code': error.code, **error.context})
+        p.error(f"{failure['title']} · {failure['message']} {failure['action']}")
+    except ValueError as error:
+        p.error(str(error))
     print(json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2))
 
 

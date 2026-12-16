@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -11,7 +12,8 @@ from .mediawiki import MediaWikiClient
 from .models import CaseMetadata, ImportManifest
 from .ocr import OCRClient
 from .store import append_log, update_job, update_summary
-from .utils import normalize_case_number, resolve_job_pdf, sanitize_filename, sha1_file, wiki_page_url
+from .scourt import COURT, PREC_PAGE, SupremeCourtClient, verify_judgment
+from .utils import import_case, pdf_wikitext, resolve_job_pdf, resolve_job_text, sanitize_filename, sha1_file, wiki_page_url
 from .wikisource import WikisourceBuilder
 
 
@@ -19,7 +21,6 @@ class Pipeline:
     def __init__(self, job_id: str | None = None, token_provider=None) -> None:
         self.job_id = job_id
         self.token_provider = token_provider
-        self.ccourt = CCourtClient(on_case=lambda: self.summary(case_confirmed=True))
 
     def summary(self, **fields):
         if self.job_id:
@@ -36,17 +37,22 @@ class Pipeline:
             update_job(self.job_id, step=name)
 
     def run(self, case_number: str, live: bool = False, pdf_url_override: str = "",
-            prepared_manifest: dict | None = None) -> ImportManifest:
+            prepared_manifest: dict | None = None, source: str = 'auto') -> ImportManifest:
         settings.prepare()
         if live and not settings.live_edits:
             raise PublicJobError("실제 게시가 비활성화되어 있습니다.", code='live_disabled')
         effective_live = bool(live and settings.live_edits)
-        self.summary(dry_run=not effective_live)
+        case_number, source = import_case(case_number, source)
+        self.summary(dry_run=not effective_live, source=source)
         if self.job_id and effective_live and self.token_provider is None:
             raise RuntimeError("웹 작업에는 사용자별 OAuth 인증이 필요합니다.")
+        if prepared_manifest is not None and not effective_live:
+            raise RuntimeError("준비된 원문은 실제 게시 작업에서만 이어서 사용할 수 있습니다.")
+        if source == 'law-text':
+            if pdf_url_override:
+                raise PublicJobError(code='scourt_address')
+            return self._law_text(case_number, effective_live, prepared_manifest)
         if prepared_manifest is not None:
-            if not effective_live:
-                raise RuntimeError("준비된 PDF는 실제 게시 작업에서만 이어서 사용할 수 있습니다.")
             self.step("verify_pdf")
             meta, pdf_path, sha1, page_count = self._load_prepared(case_number, prepared_manifest)
             base_name = pdf_path.name
@@ -56,20 +62,25 @@ class Pipeline:
             self.step("case_lookup")
             self.log(f"사건 조회: {case_number}")
             last_missing = None
-            for meta in self.ccourt.pdf_candidates(case_number, pdf_url_override):
+            client = (SupremeCourtClient(settings) if source == 'scourt'
+                      else CCourtClient(on_case=lambda: self.summary(case_confirmed=True)))
+            for meta in client.pdf_candidates(case_number, pdf_url_override):
                 self.log(f"사건 확인: {meta.case_number} / {meta.case_name}")
                 edition = meta.raw.get("source_edition", "결정문")
-                self.summary(case_confirmed=True, edition=edition)
-                suffix = f" ({edition} 수록본)" if edition in {"판례집", "공보"} else ""
-                base_name = sanitize_filename(f"{meta.case_number} {meta.case_name} 결정문{suffix}") + ".pdf"
+                if source == 'scourt':
+                    base_name = f"대법원 {case_number}.pdf"
+                else:
+                    self.summary(case_confirmed=True, edition=edition)
+                    suffix = f" ({edition} 수록본)" if edition in {"판례집", "공보"} else ""
+                    base_name = sanitize_filename(f"{meta.case_number} {meta.case_name} 결정문{suffix}") + ".pdf"
                 job_dir = settings.work_dir / (self.job_id or meta.case_number)
                 job_dir.mkdir(parents=True, exist_ok=True)
                 pdf_path = job_dir / base_name
                 self.step("download_pdf")
                 try:
-                    self.ccourt.download_pdf(meta, pdf_path)
+                    client.download_pdf(meta, pdf_path)
                 except CCourtError as exc:
-                    if exc.code not in {'pdf_http_missing', 'pdf_empty', 'pdf_not_pdf'} or pdf_url_override:
+                    if source == 'scourt' or exc.code not in {'pdf_http_missing', 'pdf_empty', 'pdf_not_pdf'} or pdf_url_override:
                         raise
                     last_missing = exc
                     self.log(f"{edition}: PDF를 받을 수 없어 다음 판본 확인")
@@ -85,6 +96,12 @@ class Pipeline:
             if not 0 < page_count <= settings.max_pdf_pages:
                 pdf_path.unlink(missing_ok=True)
                 raise PublicJobError('PDF는 1~500쪽만 처리할 수 있습니다.', code='pdf_page_limit')
+            if source == 'scourt':
+                try:
+                    verify_judgment(meta, pdf_path, settings)
+                except PublicJobError:
+                    pdf_path.unlink(missing_ok=True)
+                    raise
 
         edition = meta.raw.get("source_edition", "결정문")
         self.summary(case_confirmed=True, edition=edition)
@@ -131,7 +148,7 @@ class Pipeline:
                 if commons.page_exists(f"File:{filename}"):
                     raise RuntimeError(f"Commons에 대상 파일명이 이미 존재합니다: File:{filename}")
             description = self._commons_description(meta)
-            result = commons.upload_file(pdf_path, filename, description, "헌법재판소 공식 결정문 업로드 (KoCaseImport)")
+            result = commons.upload_file(pdf_path, filename, description, f"{meta.court} 공식 원문 업로드 (KoCaseImport)")
             filename = result['upload'].get('filename') or filename
             self.log(f"Commons 업로드 완료: File:{filename}")
         manifest.commons_filename = filename
@@ -163,12 +180,48 @@ class Pipeline:
         self._save_manifest(job_dir, manifest)
         return manifest
 
+    def _law_text(self, case_number, live, prepared):
+        from .resources import write_judgment
+
+        job_dir = settings.work_dir / (self.job_id or case_number)
+        if prepared is None:
+            self.step('case_lookup')
+            meta, body = SupremeCourtClient(settings).judgment(case_number)
+            encoded = body.encode()
+            meta.raw['text_sha256'] = hashlib.sha256(encoded).hexdigest()
+            job_dir.mkdir(parents=True, exist_ok=True)
+            write_judgment(settings, job_dir, encoded)
+        else:
+            self.step('verify_text')
+            meta = CaseMetadata(**prepared['case'])
+            if (meta.case_number != case_number or meta.court != COURT or not meta.doc_id.isdecimal()
+                    or meta.source_page_url != PREC_PAGE + meta.doc_id):
+                raise PublicJobError(code='case_mismatch')
+            path = resolve_job_text(settings.work_dir, self.job_id or '')
+            if not path or path.stat().st_size > settings.max_law_text_bytes:
+                raise PublicJobError(code='law_cached')
+            encoded = path.read_bytes()
+            if not encoded or hashlib.sha256(encoded).hexdigest() != meta.raw.get('text_sha256'):
+                raise PublicJobError(code='law_cached')
+            body = encoded.decode()
+        self.summary(case_confirmed=True, text_ready=True, edition=meta.raw['source_edition'])
+        manifest = ImportManifest(case=meta, main_title=WikisourceBuilder.work_title(case_number))
+        if live:
+            self.step('main_page')
+            wiki = MediaWikiClient(settings.wikisource_api, token_provider=self.token_provider)
+            wiki.login()
+            manifest.main_title = WikisourceBuilder(wiki).create_text_draft(meta, body)
+            self.summary(wikisource_title=manifest.main_title)
+        self._save_manifest(job_dir, manifest)
+        return manifest
+
     def _load_prepared(self, case_number: str, data: dict):
         """Use only the verified dry-run bytes; never silently fetch a new edition."""
         meta = CaseMetadata(**data['case'])
-        if normalize_case_number(meta.case_number) != normalize_case_number(case_number):
+        saved_number, saved_source = import_case(meta.case_number)
+        if saved_number != case_number or (meta.court == COURT) != (saved_source == 'scourt'):
             raise PublicJobError("저장된 사건번호가 작업과 일치하지 않습니다.", code='case_mismatch')
-        meta.case_number = normalize_case_number(meta.case_number)
+        meta.case_number = case_number
         path = resolve_job_pdf(settings.work_dir, self.job_id or '', Path(data.get('pdf_path', '')).name)
         if path is None:
             raise PublicJobError("확인했던 PDF가 없습니다. 새 Dry-run 작업이 필요합니다.", code='cached_pdf_missing')
@@ -193,11 +246,13 @@ class Pipeline:
         date = meta.decision_date or ""
         source = meta.source_page_url or meta.pdf_url
         edition = meta.raw.get("source_edition", "결정문")
+        document = edition if meta.court == COURT else '헌법재판소 결정문'
+        case_name = pdf_wikitext(' '.join(meta.case_name.split()))
         return f"""{{{{Information
-|description={{{{ko|{meta.case_number} {meta.case_name} 헌법재판소 결정문 (사용 판본: {edition})}}}}
+|description={{{{ko|{meta.case_number} {case_name} {document} (사용 판본: {edition})}}}}
 |date={date}
 |source={source}
-|author=대한민국 헌법재판소
+|author={meta.court}
 |permission=
 |other versions=
 }}}}

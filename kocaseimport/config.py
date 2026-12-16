@@ -42,7 +42,7 @@ class Settings:
     live_edits: bool = _bool("KOCASE_LIVE_EDITS", False)
     user_agent: str = os.getenv(
         "KOCASE_USER_AGENT",
-        "KoCaseImport/0.2.11 (https://ko.wikisource.org/)"
+        "KoCaseImport/0.3.0 (https://ko.wikisource.org/)"
     )
 
     ccourt_service_key: str = field(default=os.getenv("CCOURT_SERVICE_KEY", ""), repr=False)
@@ -65,6 +65,9 @@ class Settings:
     mw_bearer_token: str = field(default=os.getenv("MW_BEARER_TOKEN", ""), repr=False)
     commons_api: str = os.getenv("COMMONS_API", "https://commons.wikimedia.org/w/api.php")
     wikisource_api: str = os.getenv("WIKISOURCE_API", "https://ko.wikisource.org/w/api.php")
+
+    law_oc: str = field(default=os.getenv("LAW_OC", "").strip(), repr=False)
+    max_law_text_bytes: int = 1024 * 1024
 
     ocr_engine: str = os.getenv("OCR_ENGINE", "tesseract")
     ocr_lang: str = os.getenv("OCR_LANG", "kor")

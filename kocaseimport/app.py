@@ -10,8 +10,10 @@ from flask import Flask, abort, flash, g, redirect, render_template, request, se
 from .config import settings
 from . import auth, audit, history, database, page_review
 from .mediawiki import MediaWikiClient, MediaWikiError
-from .store import create_job, get_job, init_db, list_jobs, public_job, queue_publication, quota_status, ResourceLimit, admin_recent_jobs
-from .utils import normalize_case_number, resolve_job_pdf, wiki_page_url
+from .store import (ResourceLimit, admin_recent_jobs, create_job, get_job, init_db, list_jobs,
+                    prepared_source, public_job, queue_publication, quota_status)
+from .utils import import_case, resolve_job_pdf, resolve_job_text, wiki_page_url
+from .scourt import PREC_PAGE, official_source
 
 
 def create_app() -> Flask:
@@ -67,15 +69,31 @@ def create_app() -> Flask:
         filename = summary.get('pdf_filename') or Path(job['payload'].get('pdf_path', '')).name
         return resolve_job_pdf(settings.work_dir, job['id'], filename)
 
+    def downloaded_text(job):
+        summary = json.loads(job.get('summary') or '{}')
+        if summary.get('source') != 'law-text' or not summary.get('text_ready'):
+            return None
+        if settings.db_backend == 'mariadb':
+            from .persistence import verify_ready
+            verify_ready(settings)
+        return resolve_job_text(settings.work_dir, job['id'])
+
     def render_job(job, error=None, status=200):
         pdf_available = downloaded_pdf(job) is not None
         completed_dry_run = job['status'] == 'done' and not job['live']
-        manifest_ready = all(job['payload'].get(k) for k in ('case', 'pdf_path', 'pdf_sha1', 'page_count'))
+        text_available = downloaded_text(job) is not None
+        manifest_ready = prepared_source(json.loads(job.get('summary') or '{}'), job['payload'])
+        case = job['payload'].get('case') or {}
+        source_url = official_source(case.get('source_page_url') or '')
+        doc_id = str(case.get('doc_id', ''))
+        if text_available and doc_id.isascii() and doc_id.isdecimal():
+            source_url = PREC_PAGE + doc_id
         return render_template(
             'job.html', job=public_job(job), identity=g.identity, error=error,
-            pdf_available=pdf_available, live_enabled=settings.live_edits,
+            pdf_available=pdf_available, text_available=text_available, source_url=source_url,
+            live_enabled=settings.live_edits,
             completed_dry_run=completed_dry_run,
-            can_publish=completed_dry_run and pdf_available and manifest_ready and settings.live_edits,
+            can_publish=completed_dry_run and (pdf_available or text_available) and manifest_ready and settings.live_edits,
             quota=quota_status(g.identity['owner_id']),
         ), status
 
@@ -86,7 +104,7 @@ def create_app() -> Flask:
             g.identity['csrf'] = session['csrf']
         jobs = [public_job(j) for j in list_jobs(owner)] if owner else []
         return render_template('index.html', jobs=jobs, identity=g.identity,
-                               live_enabled=settings.live_edits, error=error,
+                               live_enabled=settings.live_edits, law_enabled=bool(settings.law_oc), error=error,
                                quota=quota_status(owner) if owner else None)
 
     @app.after_request
@@ -134,9 +152,9 @@ def create_app() -> Flask:
         try:
             if len(request.form.get('case_number', '')) > 40:
                 raise ValueError('case number too long')
-            case_number = normalize_case_number(request.form.get('case_number', ''))
+            case_number, source = import_case(request.form.get('case_number', ''), request.form.get('source', 'auto'))
         except ValueError:
-            return home('사건번호를 확인해 주세요. 예: 97헌가12, 2016헌나1'), 400
+            return home('사건번호와 원문 선택을 확인해 주세요. 예: 97헌가12, 2023다240299, 2021도3451'), 400
         live = request.form.get('live') == '1'
         if live and not settings.live_edits:
             return home('현재는 Dry-run만 사용할 수 있습니다.'), 400
@@ -148,8 +166,14 @@ def create_app() -> Flask:
         pdf_url = request.form.get('pdf_url', '').strip()
         if len(pdf_url) > 4096:
             abort(400)
+        if source == 'scourt' and pdf_url:
+            pdf_url = official_source(pdf_url)
+            if not pdf_url:
+                return home('대법원 판례속보 상세 주소 또는 공식 /sjudge/ PDF 주소를 입력해 주세요.'), 400
+        if source == 'law-text' and (pdf_url or not settings.law_oc):
+            return home('전문 조회에는 LAW_OC 설정이 필요합니다. PDF 주소는 비워 주세요.'), 400
         try:
-            job_id = create_job(case_number, live=live, pdf_url_override=pdf_url,
+            job_id = create_job(case_number, live=live, pdf_url_override=pdf_url, source=source,
                                owner_id=g.identity['owner_id'], auth_id=g.identity['auth_id'],
                                owner_name=g.identity['username'])
         except ResourceLimit as e:
@@ -171,7 +195,10 @@ def create_app() -> Flask:
             return render_job(job, '현재 실제 게시가 비활성화되어 있습니다.', 400)
         if job['live'] or job['status'] != 'done':
             return render_job(job, '완료된 Dry-run 작업만 이어서 게시할 수 있습니다.', 400)
-        if downloaded_pdf(job) is None:
+        if json.loads(job.get('summary') or '{}').get('source') == 'law-text':
+            if downloaded_text(job) is None:
+                return render_job(job, '확인했던 판례 전문이 만료되었습니다. 새 작업으로 다시 확인해 주세요.', 400)
+        elif downloaded_pdf(job) is None:
             return render_job(job, '확인했던 PDF가 남아 있지 않습니다. 새 작업으로 다시 확인해 주세요.', 400)
         auth.access_token(g.identity['auth_id'], g.identity['owner_id'])
         try:
@@ -251,6 +278,15 @@ def create_app() -> Flask:
         finally:
             wiki.s.close()
 
+    @app.get('/jobs/<job_id>/text')
+    def job_text(job_id):
+        job = owned_job(job_id)
+        path = downloaded_text(job)
+        if path is None:
+            abort(404)
+        return send_file(path, mimetype='text/plain', as_attachment=True,
+                         download_name=f"{job['case_number']}.txt", conditional=False, etag=False, max_age=0)
+
     @app.get('/jobs/<job_id>/pdf')
     def job_pdf(job_id):
         path = downloaded_pdf(owned_job(job_id))
@@ -296,7 +332,7 @@ def create_app() -> Flask:
             if len(case_number) > 40:
                 abort(400)
             try:
-                case_number = normalize_case_number(case_number)
+                case_number, _ = import_case(case_number)
             except ValueError:
                 abort(400)
         audit.record(settings, 'admin_view', actor_id=g.identity['owner_id'], actor_name=g.identity['username'])

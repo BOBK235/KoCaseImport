@@ -1,6 +1,6 @@
 {% extends 'base.html' %}{% block content %}
-<h1>헌법재판소 결정문 가져오기</h1>
-<p>공식 원문을 확인하고, 내 Wikimedia 계정으로 Commons와 한국어 위키문헌에 가져옵니다.</p>
+<h1>헌법재판소·대법원 판례 가져오기</h1>
+<p>공식 원문을 확인한 뒤 내 Wikimedia 계정으로 한국어 위키문헌에 게시할 수 있습니다.</p>
 {% include 'quota.html' %}
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if not identity.owner_id %}
@@ -8,17 +8,28 @@
 {% else %}
 <section><form method="post" action="{{ url_for('new_job') }}">
 <input type="hidden" name="csrf" value="{{ identity.csrf }}">
-<label for="case">사건번호</label><input id="case" name="case_number" type="text" placeholder="97헌가12 또는 2016헌나1" maxlength="40" required aria-describedby="case-help">
-<p id="case-help" class="muted">과거 사건은 97헌가12처럼 두 자리 연도로 입력할 수 있습니다. 2000년 이후 사건은 네 자리 연도를 입력하세요.</p>
-<details><summary>공식 PDF 주소 직접 지정</summary><label for="pdf">헌법재판소 PDF 주소</label><input id="pdf" name="pdf_url" type="url" placeholder="https://…ccourt.go.kr/…" maxlength="4096"></details>
-{% if live_enabled %}<label><input type="checkbox" name="live" value="1"> 내 계정으로 Commons 업로드 및 위키문헌 초안 게시를 실행합니다. 기존 초안은 이번 내용으로 덮어씁니다.</label>{% endif %}
-<p class="muted">{% if live_enabled %}선택하지 않으면 {% endif %}Dry-run으로 원문 확인과 PDF 다운로드만 진행합니다.</p><button type="submit">가져오기 시작</button>
+<label for="source">원문 선택</label>
+<select id="source" name="source">
+<option value="auto">사건번호로 법원 자동 선택 · 공식 PDF</option>
+<option value="ccourt">헌법재판소 · 결정문 PDF</option>
+<option value="scourt">대법원 · 판례속보 PDF</option>
+<option value="law-text"{% if not law_enabled %} disabled{% endif %}>대법원 · 국가법령정보센터 전문{% if not law_enabled %} (운영자 설정 필요){% endif %}</option>
+</select>
+<label for="case">사건번호</label><input id="case" name="case_number" type="text" placeholder="97헌가12, 2023다240299, 2021도3451" maxlength="40" required aria-describedby="case-help">
+<p id="case-help" class="muted">사건번호 한 개를 입력하세요. 대법원 판례속보에서 PDF를 찾기 어려우면 상세 주소를 지정하거나 국가법령정보센터 전문을 선택하세요.</p>
+<details><summary>공식 원문 주소 직접 지정</summary>
+<label for="pdf">헌법재판소 PDF, 대법원 판례속보 상세 페이지 또는 대법원 판결문 PDF 주소</label>
+<input id="pdf" name="pdf_url" type="url" placeholder="https://www.scourt.go.kr/sjudge/…" maxlength="4096">
+<p class="muted">국가법령정보센터 전문을 선택하면 주소를 비워 주세요.</p></details>
+{% if live_enabled %}<label><input type="checkbox" name="live" value="1"> 내 계정으로 실제 게시합니다. 기존 초안은 이번 내용으로 덮어씁니다.</label>{% endif %}
+<p class="muted">공식 PDF는 공용과 위키문헌에, 국가법령정보센터 전문은 위키문헌 초안에만 게시합니다.</p>
+<p class="muted">{% if live_enabled %}선택하지 않으면 {% endif %}Dry-run으로 원문을 확인하고 내려받습니다.</p><button type="submit">가져오기 시작</button>
 <p class="muted">운영자는 사용자명·고유 ID, 사건번호, 요청 종류·시각과 처리 결과를 확인할 수 있습니다. 요청 기록은 최대 30일 보관하며 보관 용량에 따라 더 일찍 삭제될 수 있습니다.</p>
 </form></section>
 <h2>자신의 최근 작업</h2>
 {% if jobs %}<form method="post" action="{{ url_for('confirm_delete') }}"><input type="hidden" name="csrf" value="{{ identity.csrf }}">
-<div class="table-wrap"><table><thead><tr><th>삭제 선택</th><th>사건</th><th>사건 조회</th><th>PDF 다운로드</th><th>원문 판본</th><th>Dry-run</th></tr></thead><tbody>
-{% for j in jobs %}<tr><td>{% if j.can_delete %}<input type="checkbox" name="job_ids" value="{{ j.id }}" aria-label="{{ j.case_number }} 작업 {{ j.id }} 삭제 선택">{% else %}<span class="muted">진행 중</span>{% endif %}</td><td><a href="{{ url_for('job_detail',job_id=j.id) }}">{{ j.case_number }}</a></td><td>{{ j.case_status }}</td><td>{{ j.pdf_status }}{% if j.page_count %} · {{ j.page_count }}쪽{% endif %}</td><td>{{ j.edition }}</td><td>{{ '예' if j.dry_run else '아니요' }}</td></tr>{% endfor %}
+<div class="table-wrap"><table><thead><tr><th>삭제 선택</th><th>사건</th><th>사건 조회</th><th>원문 다운로드</th><th>원문 판본</th><th>Dry-run</th></tr></thead><tbody>
+{% for j in jobs %}<tr><td>{% if j.can_delete %}<input type="checkbox" name="job_ids" value="{{ j.id }}" aria-label="{{ j.case_number }} 작업 {{ j.id }} 삭제 선택">{% else %}<span class="muted">진행 중</span>{% endif %}</td><td><a href="{{ url_for('job_detail',job_id=j.id) }}">{{ j.court }} {{ j.case_number }}</a></td><td>{{ j.case_status }}</td><td>{{ j.pdf_status }}{% if j.page_count %} · {{ j.page_count }}쪽{% endif %}</td><td>{{ j.edition }}</td><td>{{ '예' if j.dry_run else '아니요' }}</td></tr>{% endfor %}
 </tbody></table></div><p><button type="submit">선택한 조회 기록 삭제…</button></p>
 <p class="muted">다음 화면에서 삭제 대상을 확인합니다. 삭제 후에도 최근 24시간 사용량과 관리자용 요청 기록은 정해진 보관 기간 동안 유지됩니다. 이미 공용·위키문헌에 게시한 자료는 삭제되지 않습니다.</p></form>{% else %}<p class="muted">아직 작업이 없습니다.</p>{% endif %}
 {% endif %}{% endblock %}

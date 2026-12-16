@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import json
 import logging
 import multiprocessing
 import resource
@@ -116,6 +117,7 @@ def run_job(job):
         manifest = Pipeline(job["id"], token_provider=provider).run(
             job["case_number"],
             live=bool(job["live"]),
+            source=json.loads(job.get('summary') or '{}').get('source', 'auto'),
             pdf_url_override=job.get("pdf_url_override", ""),
             prepared_manifest=job['payload'] if job.get('reuse_pdf') else None,
         )

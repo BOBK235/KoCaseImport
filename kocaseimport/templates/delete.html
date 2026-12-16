@@ -1,6 +1,6 @@
 {% extends 'base.html' %}{% block title %}조회 기록 삭제 확인 · KoCaseImport{% endblock %}
 {% block content %}<h1>조회 기록 삭제 확인</h1>
-<p>선택한 {{ jobs|length }}개 작업의 조회 기록과 이 서버에 보관한 PDF·결과 파일을 삭제합니다. 삭제한 Dry-run 작업은 이어서 게시할 수 없습니다.</p>
+<p>선택한 {{ jobs|length }}개 작업의 조회 기록과 이 서버에 보관한 PDF·판례 전문·결과 파일을 삭제합니다. 삭제한 Dry-run 작업은 이어서 게시할 수 없습니다.</p>
 <ul>{% for j in jobs %}<li>{{ j.case_number }} · {{ '실제 게시' if j.live else 'Dry-run' }} · 작업 {{ j.id }}</li>{% endfor %}</ul>
 <p>이미 공용·위키문헌에 게시한 파일과 문서는 유지됩니다. 관리자용 요청·삭제 기록은 최대 30일 보관하며, 최근 24시간 사용량도 유지됩니다.</p>
 <form method="post" action="{{ url_for('delete_history') }}"><input type="hidden" name="csrf" value="{{ identity.csrf }}">

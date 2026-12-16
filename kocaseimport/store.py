@@ -184,7 +184,8 @@ def init_db() -> None:
             con.execute("INSERT OR IGNORE INTO admissions SELECT id,owner_id,'publish',updated_at FROM jobs WHERE owner_id IS NOT NULL AND live=1 AND updated_at>?", (cutoff,))
 
 
-def create_job(case_number: str, live: bool, pdf_url_override: str = "", *, owner_id: str, auth_id: str, owner_name: str = '') -> str:
+def create_job(case_number: str, live: bool, pdf_url_override: str = "", *, owner_id: str, auth_id: str,
+               owner_name: str = '', source: str = 'auto') -> str:
     if not owner_id or not auth_id:
         raise ValueError("인증된 작업 소유자가 필요합니다.")
     job_id = uuid.uuid4().hex[:12]
@@ -199,11 +200,22 @@ def create_job(case_number: str, live: bool, pdf_url_override: str = "", *, owne
             _reserve_admission(con, job_id, owner_id, 'publish', now)
         con.execute(
             "INSERT INTO jobs(id,case_number,status,step,live,pdf_url_override,created_at,updated_at,owner_id,auth_id,summary) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (job_id, case_number, "pending", "queued", int(live), pdf_url_override, now, now, owner_id, auth_id, json.dumps({"dry_run": not live})),
+            (job_id, case_number, "pending", "queued", int(live), pdf_url_override, now, now,
+             owner_id, auth_id, json.dumps({"dry_run": not live, "source": source})),
         )
         audit.record(settings, 'job_requested', actor_id=owner_id, actor_name=owner_name,
                      job={'id': job_id, 'case_number': case_number, 'live': live}, state='pending')
     return job_id
+
+
+def prepared_source(summary, payload):
+    if summary.get('pdf_expired'):
+        return False
+    if summary.get('source') == 'law-text':
+        case = payload.get('case') or {}
+        return bool(summary.get('text_ready') and case.get('raw', {}).get('text_sha256'))
+    return bool(summary.get('pdf_downloaded') and all(
+        payload.get(k) for k in ('case', 'pdf_path', 'pdf_sha1', 'page_count')))
 
 
 def queue_publication(job_id: str, *, owner_id: str, auth_id: str, owner_name: str = '') -> bool:
@@ -221,8 +233,7 @@ def queue_publication(job_id: str, *, owner_id: str, auth_id: str, owner_name: s
             return False
         summary = json.loads(row['summary'] or '{}')
         payload = json.loads(row['payload'] or '{}')
-        if not summary.get('pdf_downloaded') or summary.get('pdf_expired') or not all(
-                payload.get(k) for k in ('case', 'pdf_path', 'pdf_sha1', 'page_count')):
+        if not prepared_source(summary, payload):
             return False
         _check_queue(con, owner_id)
         _reserve_admission(con, job_id, owner_id, 'publish', con.now())
@@ -323,7 +334,7 @@ def append_log(job_id: str, message: str) -> None:
 
 
 def update_summary(job_id: str, **fields) -> None:
-    allowed = {"case_confirmed", "pdf_downloaded", "page_count", "pdf_filename", "edition", "dry_run",
+    allowed = {"case_confirmed", "source", "text_ready", "pdf_downloaded", "page_count", "pdf_filename", "edition", "dry_run",
                "commons_title", "commons_reused", "wikisource_title"}
     with _connect() as con:
         con.begin()
@@ -362,10 +373,11 @@ def public_job(job: dict) -> dict:
     payload = job.get('payload') or {}
     if isinstance(payload, str):
         payload = json.loads(payload)
+    text_only = data.get('source') == 'law-text'
     published = bool(job['live']) and status == 'done'
     commons_title = data.get('commons_title') or (payload.get('commons_title', '') if published else '')
     wikisource_title = data.get('wikisource_title') or (
-        payload.get('main_title', '') if published and payload.get('index_title') else '')
+        payload.get('main_title', '') if published and (text_only or payload.get('index_title')) else '')
     dry_run = data.get('dry_run', not bool(job['live']))
     waiting = '실행하지 않음 (Dry-run)' if dry_run else ('완료되지 않음' if status == 'failed' else '대기 중')
     case = "확인됨" if data.get("case_confirmed") else {"pending": "조회 대기 중", "running": "조회 중", "failed": "조회 실패"}.get(status, "확인되지 않음")
@@ -384,13 +396,21 @@ def public_job(job: dict) -> dict:
             pdf = 'PDF 제공 여부 확인 실패'
     if data.get('pdf_downloaded') and data.get('pdf_expired'):
         pdf += ' · 보관 기간 만료'
+    commons_waiting = waiting
+    if text_only:
+        commons_waiting = '대상 아님 (전문만 게시)'
+        pdf = '전문 수신 완료' if data.get('text_ready') else ('완료되지 않음' if status == 'failed' else '전문 조회 중')
+        if data.get('pdf_expired'):
+            pdf += ' · 보관 기간 만료'
+    court = '대법원' if data.get('source') in {'scourt', 'law-text'} else '헌법재판소'
     return {"id": job["id"], "case_number": job["case_number"], "case_status": case,
+            "court": court, "text_only": text_only,
             "pdf_status": pdf, "page_count": data.get("page_count"),
             "edition": data.get("edition") or "확인 전",
             "dry_run": dry_run,
-            "commons_status": ('공용 업로드 완료' if not data.get('commons_reused') else '공용 파일 준비 완료 · 동일 파일 재사용') if commons_title else waiting,
+            "commons_status": ('공용 업로드 완료' if not data.get('commons_reused') else '공용 파일 준비 완료 · 동일 파일 재사용') if commons_title else commons_waiting,
             "commons_url": wiki_page_url(settings.commons_api, commons_title) if commons_title else '',
-            "wikisource_status": '위키문헌 업로드 완료' if wikisource_title else ('처리 중' if commons_title and status == 'running' else waiting),
+            "wikisource_status": '위키문헌 업로드 완료' if wikisource_title else ('처리 중' if status == 'running' and (commons_title or (text_only and job['step'] == 'main_page')) else waiting),
             "wikisource_url": wiki_page_url(settings.wikisource_api, wikisource_title) if wikisource_title else '',
             "failure": failure,
             "refresh": status in {"pending", "running"}, "can_delete": status in {'done', 'failed'}}

@@ -22,6 +22,32 @@ def normalize_case_number(value: str) -> str:
     return f"{year}{m.group('type')}{m.group('num')}{m.group('etc') or ''}"
 
 
+# Keep the old constitutional-court parser strict, including its year convention.
+SUPREME_TYPE = (
+    r'(?:준재|재)?(?:다카|다|도|두|후카|후|므|마|모|그|스|추|수|우|오|무|부|초기|초재|초|아|'
+    r'카기|카확|카담|카명|카허|쿠|주|인모|전도|감도|치도|보도|어모|흐|으|누|사|허가|민상|형상|행상|민재|형재)'
+)
+SUPREME_NUMBER = re.compile(rf'(?P<year>[0-9]{{2}}|(?:19|20)[0-9]{{2}})(?P<kind>{SUPREME_TYPE})(?P<num>[0-9]{{1,10}})')
+
+
+def import_case(value: str, source: str = 'auto') -> tuple[str, str]:
+    """Return a canonical docket and the requested publication route."""
+    if source not in ('auto', 'ccourt', 'scourt', 'law-text') or len(value) > 40:
+        raise ValueError('지원하지 않는 조회 방식 또는 사건번호입니다.')
+    value = re.sub(r'[\s-]', '', value)
+    if source == 'ccourt' or (source == 'auto' and CASE_RE.fullmatch(value)):
+        return normalize_case_number(value), 'ccourt'
+    match = SUPREME_NUMBER.fullmatch(value.removeprefix('대법원'))
+    if not match:
+        raise ValueError('사건번호와 원문 선택을 확인해 주세요. 예: 97헌가12, 2023다240299, 2021도3451')
+    year, kind, number = match.groups()
+    if year.startswith('19') and len(year) == 4:
+        year = year[2:]
+    elif len(year) == 2 and int(year) < 48:
+        year = '20' + year
+    return year + kind + number, 'scourt' if source == 'auto' else source
+
+
 def sanitize_filename(value: str, max_len: int = 180) -> str:
     value = re.sub(r"[\x00-\x1f\x7f]", "", value)
     value = re.sub(r"[\\/:*?\"<>|#\[\]{}]", " ", value)
@@ -50,6 +76,16 @@ def resolve_job_pdf(work_dir: Path, job_id: str, filename: str) -> Path | None:
             or Path(filename).suffix.lower() != '.pdf'
             or not job_id or Path(job_id).name != job_id or job_id in {'.', '..'}):
         return None
+    return _job_file(work_dir, job_id, filename)
+
+
+def resolve_job_text(work_dir: Path, job_id: str) -> Path | None:
+    if not job_id or Path(job_id).name != job_id or job_id in {'.', '..'}:
+        return None
+    return _job_file(work_dir, job_id, 'judgment.txt')
+
+
+def _job_file(work_dir, job_id, filename):
     try:
         root = work_dir.resolve()
         directory = root / job_id

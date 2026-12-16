@@ -88,6 +88,29 @@ def _render_and_ocr(pdf_path, number, cfg):
             page.close()
 
 
+def _read_first_page(pdf_path, number, cfg):
+    # A docket must come from the original text on the title page, never an OCR guess.
+    import pypdfium2 as pdfium
+
+    with pdfium.PdfDocument(str(pdf_path)) as document:
+        page = document[0]
+        try:
+            layer = page.get_textpage()
+            try:
+                if layer.count_chars() > cfg.ocr_page_text_bytes:
+                    raise PublicJobError(code='ocr_result_limit')
+                return layer.get_text_bounded(errors='replace')[:6000], 'pdf-header'
+            finally:
+                layer.close()
+        finally:
+            page.close()
+
+
+def first_page_header(pdf_path, cfg):
+    text, _ = _run_page(pdf_path, 1, cfg, lambda: None, _read_first_page, {'pdf-header'}, 8)
+    return text
+
+
 def _pdf_text(pdf_path, number, cfg):
     import pypdfium2 as pdfium
 

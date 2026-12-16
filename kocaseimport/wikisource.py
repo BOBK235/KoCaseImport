@@ -8,6 +8,7 @@ from typing import Any
 from .config import settings
 from .mediawiki import MediaWikiClient, MediaWikiError
 from .models import CaseMetadata
+from .utils import pdf_wikitext
 
 
 class WikisourceBuilder:
@@ -55,7 +56,7 @@ class WikisourceBuilder:
         payload = json.dumps({"fields": fields, "categories": []}, ensure_ascii=False)
         self.client.edit_page(
             title, payload,
-            "헌법재판소 결정문 색인 자동 생성 (KoCaseImport)",
+            f"{meta.court} 판례 색인 자동 생성 (KoCaseImport)",
             contentformat="application/json",
             createonly=not settings.overwrite,
         )
@@ -97,7 +98,19 @@ class WikisourceBuilder:
         return f'초안:{case_number}'
 
     def create_main(self, meta: CaseMetadata, filename: str, page_count: int) -> str:
+        body = f'<pages index="{escape(filename, quote=True)}" from="1" to="{page_count}" />'
+        return self._publish_draft(meta, body)
+
+    def create_text_draft(self, meta: CaseMetadata, body: str) -> str:
+        text = pdf_wikitext(body)
+        # Preserve line breaks, including section headings such as 【주 문】.
+        text = text.replace('\n', '<br />\n')
+        return self._publish_draft(meta, text, show_source=True)
+
+    def _publish_draft(self, meta, body, *, show_source=False):
         title = self.work_title(meta.case_number)
+        court = meta.court.removeprefix('대한민국 ')
+        link = f'[{meta.source_page_url} 국가법령정보센터 원문]' if show_source else ''
 
         def value(text):
             text = escape(' '.join(str(text).split()), quote=True)
@@ -106,7 +119,9 @@ class WikisourceBuilder:
             return text
 
         year = meta.decision_date[:4] if re.match(r'^\d{4}-\d{2}-\d{2}$', meta.decision_date) else ''
-        description = (f'{meta.decision_date} 선고. ' if meta.decision_date else '')
+        is_order = '결정' in meta.result or '결정문' in meta.raw.get('source_edition', '')
+        action = '자 결정' if court == '대법원' and is_order else '선고'
+        description = f'{meta.decision_date} {action}. ' if meta.decision_date else ''
         description += '원문 판본: ' + meta.raw.get('source_edition', '결정문') + '.'
         text = (
             '{{머리말\n'
@@ -120,15 +135,16 @@ class WikisourceBuilder:
             f'| 설명 = {value(description)}\n'
             '| 분류없음 = true\n'
             '}}\n\n'
-            f'<pages index="{escape(filename, quote=True)}" from="1" to="{page_count}" />\n'
+            f'{body}\n'
+            f'{link}'
             f'\n<!-- 원문: {escape(meta.source_page_url, quote=True)} -->\n'
             '\n== 라이선스 ==\n{{PD-South Korea-exempt}}\n\n'
-            '[[분류:대한민국 헌법재판소 판례]]\n'
+            f'[[분류:대한민국 {court} 판례]]\n'
         )
         self.client.edit_page(
             title,
             text,
-            "헌법재판소 결정문 초안 게시 (KoCaseImport)",
+            f"{court} 판례 초안 게시 (KoCaseImport)",
             createonly=False,
         )
         return title

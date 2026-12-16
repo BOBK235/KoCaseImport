@@ -566,3 +566,43 @@ def test_review_requires_owner_preview_and_current_revision(env, monkeypatch):
     assert edit.args[0] == '페이지:공용 이름.pdf/1' and edit.kwargs['baserevid'] == 12
     assert json.loads(edit.args[1]) == {**original, 'body': '헌법상 수도의 개념',
                                         'level': {'level': 1, 'user': 'alice'}}
+
+
+def test_law_text_download_and_publish_verified_dry_run(env, monkeypatch):
+    from kocaseimport.models import CaseMetadata
+    from kocaseimport.scourt import COURT, PREC_PAGE
+
+    app, _, cfg = env
+    cfg = replace(cfg, law_oc='test-only')
+    enable_publication(cfg, monkeypatch)
+    alice, bob = app.test_client(), app.test_client()
+    login(alice, 'alice')
+    login(bob, 'bob')
+    case = CaseMetadata('2021도3451', court=COURT, doc_id='228541', source_page_url=PREC_PAGE + '228541',
+                        raw={'source_edition': '국가법령정보센터 판례 전문'})
+    body = '【주 문】\n공식 본문 {{틀}}\n【이 유】\n테스트용 문구'
+    lookup = Mock(return_value=(case, body))
+    monkeypatch.setattr(pipeline.SupremeCourtClient, 'judgment', lookup)
+    wiki = Mock()
+    create_wiki = Mock(return_value=wiki)
+    monkeypatch.setattr(pipeline, 'MediaWikiClient', create_wiki)
+    job = enqueue(alice, case_number='2021도3451', source='law-text')
+    worker.run_job(store.claim_next_job())
+    url = '/jobs/' + job
+    assert store.get_job(job)['status'] == 'done'
+    assert '판례 전문' in alice.get(url, base_url=BASE).text
+    assert bob.get(url + '/text', base_url=BASE).status_code == 404
+    assert alice.get(url + '/text', base_url=BASE).data.decode() == body
+    assert alice.get(url + '/pdf', base_url=BASE).status_code == 404
+    create_wiki.assert_not_called()
+    assert alice.post(url + '/publish', data={'csrf': csrf(alice)}, base_url=BASE).status_code == 302
+    worker.run_job(store.claim_next_job())
+    lookup.assert_called_once()
+    assert create_wiki.call_count == 1 and create_wiki.call_args.args[0] == cfg.wikisource_api
+    wiki.upload_file.assert_not_called()
+    wiki.edit_page.assert_called_once()
+    title, text, _ = wiki.edit_page.call_args.args
+    assert title == '초안:2021도3451'
+    assert '대한민국 대법원 판례' in text and '헌법재판소' not in text
+    assert '<pages ' not in text and '{{틀}}' not in text and PREC_PAGE + '228541' in text
+    assert '위키문헌 업로드 완료' in alice.get(url, base_url=BASE).text

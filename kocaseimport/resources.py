@@ -85,6 +85,23 @@ def remove_partial_files(cfg, job_id):
                 path.unlink(missing_ok=True)
 
 
+def write_judgment(cfg, job_dir, data):
+    """Retain the exact DRF text outside the database for dry-run continuation."""
+    if len(data) > cfg.max_law_text_bytes:
+        raise ResourceLimit('판례 전문이 허용 크기를 넘었습니다.')
+    with download_budget(cfg) as available:
+        if len(data) > available:
+            raise ResourceLimit('판례 전문을 보관할 공간이 부족합니다.', code='work_storage_full')
+        path = job_dir / 'judgment.txt'
+        partial = path.with_suffix('.txt.part')
+        try:
+            partial.write_bytes(data)
+            check_storage_lock()
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
+
+
 def write_manifest(cfg, job_dir, data):
     encoded = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
     if len(encoded) > cfg.max_manifest_bytes:

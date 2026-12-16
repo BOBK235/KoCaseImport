@@ -23,9 +23,72 @@ class CCourtError(PublicJobError):
         super().__init__(message, code=code, **context)
 
 
-class CCourtClient:
+class OfficialPDFClient:
+    """Common bounded download. Each court validates every URL and redirect."""
+
+    def download_pdf(self, meta: CaseMetadata, dest: Path) -> Path:
+        from .resources import download_budget
+        with download_budget(self.cfg) as budget:
+            return self._download_pdf(meta, dest, budget)
+
+    def _download_pdf(self, meta: CaseMetadata, dest: Path, budget: int) -> Path:
+        import time
+        deadline = time.monotonic() + self.cfg.download_seconds
+        url = meta.pdf_url
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temporary = dest.with_suffix(dest.suffix + ".part")
+        size_code = 'pdf_size_limit' if budget >= self.cfg.max_pdf_bytes else 'work_storage_full'
+        try:
+            for _ in range(6):
+                if not self._official(url):
+                    raise CCourtError("비공식 도메인 또는 비HTTP(S) PDF 다운로드는 차단되었습니다.", code='pdf_address_blocked')
+                with self.s.get(url, stream=True, timeout=90, allow_redirects=False) as r:
+                    if r.status_code in {301, 302, 303, 307, 308}:
+                        if not r.headers.get("Location"):
+                            raise CCourtError("PDF 다운로드: 리디렉션 주소가 없습니다.", code='pdf_redirect')
+                        url = urljoin(url, r.headers["Location"])
+                        continue
+                    if r.status_code != 200:
+                        raise CCourtError(f"PDF 다운로드: HTTP {r.status_code}.",
+                                          code='pdf_http_missing' if r.status_code in {404, 410} else 'pdf_http',
+                                          http_status=r.status_code)
+                    length = r.headers.get('Content-Length', '')
+                    if length.isdigit() and int(length) > budget:
+                        raise CCourtError('PDF 크기 또는 보관 공간 한도를 초과했습니다.', code=size_code)
+                    received = 0
+                    with temporary.open("wb") as f:
+                        for chunk in r.iter_content(256 * 1024):
+                            check_storage_lock()
+                            if time.monotonic() > deadline:
+                                raise CCourtError('PDF 다운로드 시간 한도를 초과했습니다.', code='pdf_timeout')
+                            if chunk:
+                                received += len(chunk)
+                                if received > budget:
+                                    raise CCourtError('PDF 크기 또는 보관 공간 한도를 초과했습니다.', code=size_code)
+                                f.write(chunk)
+                with temporary.open("rb") as f:
+                    signature = f.read(5)
+                    if signature != b"%PDF-":
+                        raise CCourtError("다운로드 응답이 PDF가 아닙니다. HTML 오류화면·XML·HWP는 업로드하지 않습니다.",
+                                          code='pdf_not_pdf' if signature else 'pdf_empty')
+                temporary.replace(dest)
+                return dest
+            raise CCourtError("PDF 다운로드: 리디렉션 횟수를 초과했습니다.", code='pdf_redirect')
+        except requests.RequestException as exc:
+            code = ('pdf_timeout' if isinstance(exc, requests.Timeout) else
+                    'pdf_tls' if isinstance(exc, requests.exceptions.SSLError) else 'pdf_connection')
+            raise CCourtError(f"PDF 다운로드: 통신 실패 ({type(exc).__name__}).", code=code) from None
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class CCourtClient(OfficialPDFClient):
     ISEARCH_BASE = "https://isearch.ccourt.go.kr/"
     VIEW_API = ISEARCH_BASE + "api/index/searcher/view"
+
+    @property
+    def cfg(self):
+        return settings
 
     def __init__(self, on_case=None) -> None:
         self.on_case = on_case or (lambda: None)
@@ -252,58 +315,3 @@ class CCourtClient:
             return datetime.strptime(digits, "%Y%m%d").date().isoformat()
         except ValueError:
             raise CCourtError("헌재 응답의 날짜 형식이 YYYYMMDD가 아니거나 유효하지 않습니다.") from None
-
-    def download_pdf(self, meta: CaseMetadata, dest: Path) -> Path:
-        from .resources import check_storage_lock, download_budget
-        with download_budget(settings) as budget:
-            return self._download_pdf(meta, dest, budget)
-
-    def _download_pdf(self, meta: CaseMetadata, dest: Path, budget: int) -> Path:
-        import time
-        deadline = time.monotonic() + settings.download_seconds
-        url = meta.pdf_url
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        temporary = dest.with_suffix(dest.suffix + ".part")
-        size_code = 'pdf_size_limit' if budget >= settings.max_pdf_bytes else 'work_storage_full'
-        try:
-            for _ in range(6):
-                if not self._official(url):
-                    raise CCourtError("비공식 도메인 또는 비HTTP(S) PDF 다운로드는 차단되었습니다.", code='pdf_address_blocked')
-                with self.s.get(url, stream=True, timeout=90, allow_redirects=False) as r:
-                    if r.status_code in {301, 302, 303, 307, 308}:
-                        if not r.headers.get("Location"):
-                            raise CCourtError("PDF 다운로드: 리디렉션 주소가 없습니다.", code='pdf_redirect')
-                        url = urljoin(url, r.headers["Location"])
-                        continue
-                    if r.status_code != 200:
-                        raise CCourtError(f"PDF 다운로드: HTTP {r.status_code}.",
-                                          code='pdf_http_missing' if r.status_code in {404, 410} else 'pdf_http',
-                                          http_status=r.status_code)
-                    length = r.headers.get('Content-Length', '')
-                    if length.isdigit() and int(length) > budget:
-                        raise CCourtError('PDF 크기 또는 보관 공간 한도를 초과했습니다.', code=size_code)
-                    received = 0
-                    with temporary.open("wb") as f:
-                        for chunk in r.iter_content(256 * 1024):
-                            check_storage_lock()
-                            if time.monotonic() > deadline:
-                                raise CCourtError('PDF 다운로드 시간 한도를 초과했습니다.', code='pdf_timeout')
-                            if chunk:
-                                received += len(chunk)
-                                if received > budget:
-                                    raise CCourtError('PDF 크기 또는 보관 공간 한도를 초과했습니다.', code=size_code)
-                                f.write(chunk)
-                with temporary.open("rb") as f:
-                    signature = f.read(5)
-                    if signature != b"%PDF-":
-                        raise CCourtError("다운로드 응답이 PDF가 아닙니다. HTML 오류화면·XML·HWP는 업로드하지 않습니다.",
-                                          code='pdf_not_pdf' if signature else 'pdf_empty')
-                temporary.replace(dest)
-                return dest
-            raise CCourtError("PDF 다운로드: 리디렉션 횟수를 초과했습니다.", code='pdf_redirect')
-        except requests.RequestException as exc:
-            code = ('pdf_timeout' if isinstance(exc, requests.Timeout) else
-                    'pdf_tls' if isinstance(exc, requests.exceptions.SSLError) else 'pdf_connection')
-            raise CCourtError(f"PDF 다운로드: 통신 실패 ({type(exc).__name__}).", code=code) from None
-        finally:
-            temporary.unlink(missing_ok=True)
