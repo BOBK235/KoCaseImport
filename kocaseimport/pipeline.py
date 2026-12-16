@@ -49,9 +49,7 @@ class Pipeline:
         if prepared_manifest is not None and not effective_live:
             raise RuntimeError("준비된 원문은 실제 게시 작업에서만 이어서 사용할 수 있습니다.")
         if source == 'law-text':
-            if pdf_url_override:
-                raise PublicJobError(code='scourt_address')
-            return self._law_text(case_number, effective_live, prepared_manifest)
+            return self._law_text(case_number, effective_live, prepared_manifest, pdf_url_override)
         if prepared_manifest is not None:
             self.step("verify_pdf")
             meta, pdf_path, sha1, page_count = self._load_prepared(case_number, prepared_manifest)
@@ -180,13 +178,17 @@ class Pipeline:
         self._save_manifest(job_dir, manifest)
         return manifest
 
-    def _law_text(self, case_number, live, prepared):
+    def _law_text(self, case_number, live, prepared, source_url):
         from .resources import write_judgment
 
         job_dir = settings.work_dir / (self.job_id or case_number)
         if prepared is None:
             self.step('law_config')
-            meta, body = SupremeCourtClient(settings, on_step=self.step).judgment(case_number)
+            client = SupremeCourtClient(settings, on_step=self.step)
+            try:
+                meta, body = client.judgment(case_number, source_url)
+            finally:
+                client.s.close()
             self.step('law_save')
             encoded = body.encode()
             meta.raw['text_sha256'] = hashlib.sha256(encoded).hexdigest()
@@ -196,7 +198,8 @@ class Pipeline:
             self.step('verify_text')
             meta = CaseMetadata(**prepared['case'])
             if (meta.case_number != case_number or meta.court != COURT or not meta.doc_id.isdecimal()
-                    or meta.source_page_url != PREC_PAGE + meta.doc_id):
+                    or meta.source_page_url != PREC_PAGE + meta.doc_id
+                    or (source_url and source_url != meta.source_page_url)):
                 raise PublicJobError(code='case_mismatch')
             path = resolve_job_text(settings.work_dir, self.job_id or '')
             if not path or path.stat().st_size > settings.max_law_text_bytes:

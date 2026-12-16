@@ -586,7 +586,7 @@ def test_law_text_download_and_publish_verified_dry_run(env, monkeypatch):
     wiki = Mock()
     create_wiki = Mock(return_value=wiki)
     monkeypatch.setattr(pipeline, 'MediaWikiClient', create_wiki)
-    job = enqueue(alice, case_number='2021도3451', source='law-text')
+    job = enqueue(alice, case_number='2021도3451', source='law-text', pdf_url=case.source_page_url + '#top')
     worker.run_job(store.claim_next_job())
     url = '/jobs/' + job
     assert store.get_job(job)['status'] == 'done'
@@ -597,7 +597,7 @@ def test_law_text_download_and_publish_verified_dry_run(env, monkeypatch):
     create_wiki.assert_not_called()
     assert alice.post(url + '/publish', data={'csrf': csrf(alice)}, base_url=BASE).status_code == 302
     worker.run_job(store.claim_next_job())
-    lookup.assert_called_once()
+    lookup.assert_called_once_with('2021도3451', case.source_page_url)
     assert create_wiki.call_count == 1 and create_wiki.call_args.args[0] == cfg.wikisource_api
     wiki.upload_file.assert_not_called()
     wiki.edit_page.assert_called_once()

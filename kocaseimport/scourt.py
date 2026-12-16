@@ -28,6 +28,15 @@ MAX_LOOKUP = 4 * 1024 * 1024
 DOCKET_TOKEN = re.compile(r'(?<![0-9])' + SUPREME_NUMBER.pattern + r'(?![0-9])')
 
 
+def law_document_id(url):
+    """Only extract the numeric precedent ID. Never fetch a user-supplied URL."""
+    match = re.fullmatch(
+        r'https://(?:www\.)?law\.go\.kr/(?:LSW/)?precInfoP\.do\?precSeq=([0-9]{1,15})(?:#[^\s]*)?',
+        url,
+    )
+    return match[1] if match else ''
+
+
 def official_source(url):
     """Reconstruct only supported static file and gubun=4 detail links."""
     try:
@@ -241,9 +250,7 @@ class SupremeCourtClient(OfficialPDFClient):
             raise PublicJobError(code='law_id')
         return values.pop()
 
-    def judgment(self, case):
-        if not self.cfg.law_oc:
-            raise PublicJobError(code='law_config')
+    def _find_document_id(self, case):
         result = self._law('lawSearch.do', 'PrecSearch', nb=case, org='400201', display=100, page=1)
         rows = result.get('prec')
         if rows is None or rows == '':
@@ -259,7 +266,17 @@ class SupremeCourtClient(OfficialPDFClient):
         ids = {self._document_id(r) for r in rows if self._exact(r, case)}
         if len(ids) != 1:
             raise PublicJobError(code='case_ambiguous' if ids else 'law_missing')
-        doc_id = ids.pop()
+        return ids.pop()
+
+    def judgment(self, case, source_url=''):
+        if not self.cfg.law_oc:
+            raise PublicJobError(code='law_config')
+        if source_url:
+            doc_id = law_document_id(source_url)
+            if not doc_id:
+                raise PublicJobError(code='law_address')
+        else:
+            doc_id = self._find_document_id(case)
         item = self._law('lawService.do', 'PrecService', ID=doc_id)
         if self._document_id(item) != doc_id or not self._exact(item, case):
             raise PublicJobError(code='case_mismatch')

@@ -13,7 +13,7 @@ from .mediawiki import MediaWikiClient, MediaWikiError
 from .store import (ResourceLimit, admin_recent_jobs, create_job, get_job, init_db, list_jobs,
                     prepared_source, public_job, queue_publication, quota_status)
 from .utils import import_case, resolve_job_pdf, resolve_job_text, wiki_page_url
-from .scourt import PREC_PAGE, official_source
+from .scourt import PREC_PAGE, law_document_id, official_source
 
 
 def create_app() -> Flask:
@@ -170,8 +170,14 @@ def create_app() -> Flask:
             pdf_url = official_source(pdf_url)
             if not pdf_url:
                 return home('대법원 판례속보 상세 주소 또는 공식 /sjudge/ PDF 주소를 입력해 주세요.'), 400
-        if source == 'law-text' and (pdf_url or not settings.law_oc):
-            return home('전문 조회에는 LAW_OC 설정이 필요합니다. PDF 주소는 비워 주세요.'), 400
+        if source == 'law-text':
+            if not settings.law_oc:
+                return home('전문 조회에는 LAW_OC 설정이 필요합니다.'), 400
+            if pdf_url:
+                doc_id = law_document_id(pdf_url)
+                if not doc_id:
+                    return home('국가법령정보센터 판례 주소를 확인하세요. 예: ' + PREC_PAGE + '228541'), 400
+                pdf_url = PREC_PAGE + doc_id
         try:
             job_id = create_job(case_number, live=live, pdf_url_override=pdf_url, source=source,
                                owner_id=g.identity['owner_id'], auth_id=g.identity['auth_id'],

@@ -15,6 +15,8 @@ def _check_message(message):
     if any(term in text for term in ('webfirewall', 'requestedurlwasrejected', 'accessdenied',
                                      '접근이차단', '비정상적인접근', '접근이제한')):
         raise PublicJobError(code='law_blocked')
+    if '필수입력요소검증에실패' in text or '필수입력값이존재하지않' in text:
+        raise PublicJobError(code='law_required')
     if '일치하는판례가없' in text or '검색결과가없' in text:
         raise PublicJobError(code='law_missing')
 

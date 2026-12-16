@@ -112,3 +112,41 @@ def test_law_check_never_prints_secrets_or_retries_denials(monkeypatch, capsys):
         result = capsys.readouterr()
         assert '[' + code + ']' in result.out and '판례 목록 조회' in result.out
         assert 'private-demo' not in result.out + result.err and fetch.call_count == 1
+
+
+def test_law_check_separates_required_input_and_direct_auth(monkeypatch, capsys):
+    from kocaseimport import manage
+    monkeypatch.setattr(manage, 'settings', replace(settings, law_oc='private-demo'))
+    missing = {'result': '필수입력요소 검증에 실패하였습니다.',
+               'msg': '필수 입력값이 존재하지 않습니다. 요청 URL을 확인해 주세요.'}
+    denied = {'result': '사용자 정보 검증에 실패하였습니다.', 'msg': 'private-demo'}
+    fetch = Mock(side_effect=[json.dumps(missing), json.dumps(denied)])
+    monkeypatch.setattr(scourt.SupremeCourtClient, '_fetch', fetch)
+    assert manage.check_law() == 1
+    out = capsys.readouterr().out
+    assert '[law_required]' in out and '[law_auth]' in out and 'private-demo' not in out
+    assert fetch.call_count == 2
+    assert fetch.call_args_list[0].args[1]['nb'] == '2021도3451'
+    assert fetch.call_args_list[1].args[1]['ID'] == '228541'
+
+
+def test_law_direct_lookup_only_accepts_exact_case_and_official_id():
+    client = scourt.SupremeCourtClient(replace(settings, law_oc='private-demo'))
+    url = scourt.PREC_PAGE + '228541'
+    detail = {'법원명': '대법원', '사건번호': '2021도3451', '판례정보일련번호': 228541,
+              '판례내용': '【주 문】<br/>시험용 문구'}
+    client._fetch = Mock(return_value=json.dumps({'PrecService': detail}))
+    for bad in (url.replace('.kr/', '.kr.example.org/'), url + '&precSeq=99',
+                url + '&OC=private-demo', url.replace('https:', 'http:'), PDF):
+        with pytest.raises(PublicJobError) as err:
+            client.judgment('2021도3451', bad)
+        assert err.value.code == 'law_address'
+    client._fetch.assert_not_called()
+    meta, _ = client.judgment('2021도3451', url)
+    assert meta.doc_id == '228541' and meta.source_page_url == url
+    assert client._fetch.call_args.args[0] == scourt.LAW + 'lawService.do'
+    assert client._fetch.call_args.args[1]['ID'] == '228541'
+    for case, address in [('2021도3452', url), ('2021도3451', scourt.PREC_PAGE + '228542')]:
+        with pytest.raises(PublicJobError) as err:
+            client.judgment(case, address)
+        assert err.value.code == 'case_mismatch'

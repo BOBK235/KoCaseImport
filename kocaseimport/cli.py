@@ -12,7 +12,8 @@ def main() -> None:
     p.add_argument("--live", action="store_true", help="실제 Wikimedia 업로드/편집 수행")
     p.add_argument("--source", choices=("auto", "ccourt", "scourt", "law-text"), default="auto",
                    help="공식 PDF 자동 선택, 헌법재판소, 대법원 판례속보 또는 국가법령정보센터 전문")
-    p.add_argument("--pdf-url", default="", help="공식 PDF 주소 또는 대법원 판례속보 상세 주소")
+    p.add_argument("--pdf-url", "--source-url", default="",
+                   help="공식 PDF, 대법원 판례속보 상세 주소 또는 국가법령정보센터 판례 주소")
     args = p.parse_args()
     from .errors import PublicJobError, describe_failure
     try:

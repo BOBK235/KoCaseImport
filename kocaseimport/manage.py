@@ -12,10 +12,10 @@ from .config import settings
 from . import auth, database, migration, persistence
 
 
-def check_law():
+def check_law(direct=False):
     """Run the same read-only lookup as the web worker. Print only allowlisted diagnostics."""
     from .errors import PHASES, PublicJobError, describe_failure
-    from .scourt import SupremeCourtClient
+    from .scourt import PREC_PAGE, SupremeCourtClient
 
     step = 'law_config'
 
@@ -24,15 +24,33 @@ def check_law():
         step = name
         print(PHASES[name], flush=True)
 
-    client = SupremeCourtClient(settings, on_step=progress)
-    try:
-        client.judgment('2021도3451')
-    except PublicJobError as exc:
+    def report(exc):
         failure = describe_failure({'stage': step, 'code': exc.code, **exc.context})
         print(f"[{failure['code']}] {failure['stage']} · {failure['title']}", flush=True)
         for detail in failure['details']:
             print(detail)
         print(failure['action'])
+
+    client = SupremeCourtClient(settings, on_step=progress)
+    example = PREC_PAGE + '228541'
+    try:
+        if direct:
+            client.judgment('2021도3451', example)
+            print('[detail_ok] 대법원 2021도3451 본문 및 사건 일치 확인 완료 · 목록은 점검하지 않았습니다.')
+            return 0
+        try:
+            client.judgment('2021도3451')
+        except PublicJobError as exc:
+            if not step.startswith('law_list_') or exc.code != 'law_required':
+                raise
+            report(exc)
+            # The official example has a known ID. It is never substituted in a web job.
+            print('목록 조회 실패 · 예시 판례 일련번호 228541로 본문을 별도 점검합니다.', flush=True)
+            client.judgment('2021도3451', example)
+            print('[detail_ok] 본문 직접 조회만 성공했습니다. 국가법령정보센터 판례 주소를 지정하세요.')
+            return 1
+    except PublicJobError as exc:
+        report(exc)
         return 1
     except Exception:
         # Never log raw exception text, request URLs, credentials or court data.
@@ -54,14 +72,15 @@ def main():
     sub.add_parser('import').add_argument('archive')
     sub.add_parser('check')
     sub.add_parser('diagnose')
-    sub.add_parser('law-check', help='법제처 판례 목록과 본문을 읽기 전용으로 확인')
+    law_check = sub.add_parser('law-check', help='법제처 판례 목록과 본문을 읽기 전용으로 확인')
+    law_check.add_argument('--direct', action='store_true', help='예시 판례 일련번호로 본문만 확인')
     for command in ('revoke-auth', 'rotate-auth-keys'):
         p = sub.add_parser(command)
         p.add_argument('--confirm', action='store_true', required=True)
         p.add_argument('--restored-backup', action='store_true')
     args = parser.parse_args()
     if args.command == 'law-check':
-        return check_law()
+        return check_law(direct=args.direct)
     try:
         auth.validate_config()
         if settings.db_backend != 'mariadb':
