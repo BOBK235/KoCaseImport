@@ -61,6 +61,7 @@ def test_law_exact_court_docket_and_verified_full_text():
               '선고일자': '20250724', '판결요지': '요약', '판례내용': '【주 문】<br/>주문 내용<br/>【이 유】<br/>이유 내용'}
     result = {'PrecSearch': {'prec': [{**row, '법원명': '서울고등법원', '판례일련번호': '555'}, row]}}
     for bad, expected in [({}, ''), ({'법원명': '서울고등법원'}, 'case_mismatch'),
+                          ({'법원종류코드': 400202}, 'case_mismatch'),
                           ({'판례정보일련번호': 999}, 'case_mismatch'), ({'판례내용': ''}, 'law_incomplete')]:
         client._fetch = Mock(side_effect=[json.dumps(result), json.dumps({'PrecService': {**detail, **bad}})])
         if expected:
@@ -75,6 +76,29 @@ def test_law_exact_court_docket_and_verified_full_text():
         assert client._fetch.call_args_list[0].args[1]['org'] == '400201'
         assert client._fetch.call_args_list[0].args[1]['nb'] == CASE
         assert client._fetch.call_args.args[1]['ID'] == '123'
+
+
+def test_law_list_blank_court_code_and_conflicting_results():
+    client = scourt.SupremeCourtClient(replace(settings, law_oc='private-demo'))
+    case = '2021도3451'
+    row = {'판례일련번호': '228541', '사건번호': case, '법원명': '대법원', '법원종류코드': ''}
+    detail = {'판례정보일련번호': 228541, '사건번호': case, '법원명': '대법원',
+              '법원종류코드': 400201, '판례내용': '【주 문】<br/>검증용 본문'}
+    listing = json.dumps({'PrecSearch': {'totalCnt': '1', 'prec': [row]}})
+    client._fetch = Mock(side_effect=[listing, json.dumps({'PrecService': detail})])
+    meta, _ = client.judgment(case)
+    assert meta.doc_id == '228541' and client._fetch.call_args.args[1]['ID'] == '228541'
+    for rows, code in [
+        ([], 'law_missing'),
+        ([{**row, '법원명': '서울고등법원'}], 'law_no_match'),
+        ([{**row, '법원종류코드': '400202'}], 'law_no_match'),
+        ([{**row, '사건번호': '2021도34510'}], 'law_no_match'),
+        ([row, {**row, '판례일련번호': '123'}], 'case_ambiguous'),
+    ]:
+        client._fetch = Mock(return_value=json.dumps({'PrecSearch': {'totalCnt': len(rows), 'prec': rows}}))
+        with pytest.raises(PublicJobError) as error:
+            client.judgment(case)
+        assert error.value.code == code and client._fetch.call_count == 1
 
 
 def test_law_retries_only_unreadable_format_and_validates_xml():

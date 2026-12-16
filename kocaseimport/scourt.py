@@ -239,9 +239,13 @@ class SupremeCourtClient(OfficialPDFClient):
 
     @staticmethod
     def _exact(item, case):
-        return (isinstance(item, dict) and str(item.get('법원명', '')).strip() == '대법원'
-                and str(item.get('법원종류코드', '400201')).strip() == '400201'
-                and case in _members(str(item.get('사건번호', ''))))
+        if not isinstance(item, dict) or str(item.get('법원명', '')).strip() != '대법원':
+            return False
+        # PrecSearch can return a blank code even when org=400201 was requested.
+        code = item.get('법원종류코드')
+        if code is not None and str(code).strip() not in ('', '400201'):
+            return False
+        return case in _members(str(item.get('사건번호', '')))
 
     @staticmethod
     def _document_id(item):
@@ -263,9 +267,13 @@ class SupremeCourtClient(OfficialPDFClient):
         total = str(result.get('totalCnt', len(rows))).strip()
         if not re.fullmatch(r'[0-9]{1,9}', total) or int(total) != len(rows):
             raise PublicJobError(code='law_count')
+        if not rows:
+            raise PublicJobError(code='law_missing')
         ids = {self._document_id(r) for r in rows if self._exact(r, case)}
-        if len(ids) != 1:
-            raise PublicJobError(code='case_ambiguous' if ids else 'law_missing')
+        if not ids:
+            raise PublicJobError(code='law_no_match')
+        if len(ids) > 1:
+            raise PublicJobError(code='case_ambiguous')
         return ids.pop()
 
     def judgment(self, case, source_url=''):

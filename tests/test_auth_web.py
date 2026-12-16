@@ -614,7 +614,7 @@ def test_law_detail_failure_shows_stage_without_raw_response(env, monkeypatch):
     alice = app.test_client()
     login(alice, 'alice')
     job = enqueue(alice, case_number='2021도3451', source='law-text')
-    row = {'법원명': '대법원', '사건번호': '2021도3451', '판례일련번호': '228541'}
+    row = {'법원명': '대법원', '사건번호': '2021도3451', '판례일련번호': '228541', '법원종류코드': ''}
     fetch = Mock(side_effect=[json.dumps({'PrecSearch': {'prec': row}}),
                               '{"private-demo":', '<html>private-demo</html>'])
     monkeypatch.setattr(pipeline.SupremeCourtClient, '_fetch', fetch)

@@ -42,7 +42,7 @@ class Settings:
     live_edits: bool = _bool("KOCASE_LIVE_EDITS", False)
     user_agent: str = os.getenv(
         "KOCASE_USER_AGENT",
-        "KoCaseImport/0.3.2 (https://ko.wikisource.org/)"
+        "KoCaseImport/0.3.3 (https://ko.wikisource.org/)"
     )
 
     ccourt_service_key: str = field(default=os.getenv("CCOURT_SERVICE_KEY", ""), repr=False)
