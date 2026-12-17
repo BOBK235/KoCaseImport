@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
+from . import limits, reviews, pdf_identity
 from .ccourt import CCourtClient, CCourtError
 from .config import settings
 from .errors import PublicJobError
@@ -77,9 +78,15 @@ class Pipeline:
             base_name = pdf_path.name
             job_dir = pdf_path.parent
 
+        verified = True
+        if source == 'ccourt':
+            verified = pdf_identity.verify(meta, pdf_path, settings, manual=bool(pdf_url_override),
+                                           cached=prepared_manifest is not None)
         edition = meta.raw.get("source_edition", "결정문")
-        self.summary(case_confirmed=True, edition=edition)
-        self.log(f"원문 판본: {edition} / {meta.source_page_url}")
+        self.summary(case_confirmed=True, edition=edition, pdf_verified=verified)
+        if effective_live and not verified:
+            raise PublicJobError(code='ccourt_unverified')
+        self.log(f"원문 판본: {edition}")
         for warning in meta.raw.get("lookup_warnings", []):
             self.log(f"조회 알림: {warning}")
         self.summary(pdf_downloaded=True, page_count=page_count, pdf_filename=base_name)
@@ -87,7 +94,7 @@ class Pipeline:
 
         # The full API response is not needed to resume publishing. Avoid
         # duplicating long decision text in both SQLite and manifest.json.
-        meta.raw = {'source_edition': edition}
+        meta.raw = {'source_edition': edition, 'verified_link': bool(meta.raw.get('verified_link'))}
 
         manifest = ImportManifest(
             case=meta,
@@ -103,6 +110,7 @@ class Pipeline:
             self._save_manifest(job_dir, manifest)
             return manifest
 
+        limits.reserve(pages=page_count, ocr=2*page_count, edits=page_count+3)
         commons = MediaWikiClient(settings.commons_api, token_provider=self.token_provider)
         wikisource = MediaWikiClient(settings.wikisource_api, token_provider=self.token_provider)
         commons.login()
@@ -146,7 +154,11 @@ class Pipeline:
         manifest.page_titles = page_titles
 
         self.step("main_page")
-        main_title = builder.create_main(meta, filename, page_count)
+        try:
+            main_title = builder.create_main(meta, filename, page_count)
+        except reviews.DraftPending as exc:
+            exc.manifest = manifest.to_dict()
+            raise
         manifest.main_title = main_title
         self.log(f"본문 완료: {main_title}")
         self.summary(wikisource_title=main_title)
@@ -242,7 +254,11 @@ class Pipeline:
             self.step('main_page')
             wiki = MediaWikiClient(settings.wikisource_api, token_provider=self.token_provider)
             wiki.login()
-            manifest.main_title = WikisourceBuilder(wiki).create_text_draft(meta, body)
+            try:
+                manifest.main_title = WikisourceBuilder(wiki).create_text_draft(meta, body)
+            except reviews.DraftPending as exc:
+                exc.manifest = manifest.to_dict()
+                raise
             self.summary(wikisource_title=manifest.main_title)
         self._save_manifest(job_dir, manifest)
         return manifest
@@ -277,7 +293,12 @@ class Pipeline:
     def _commons_description(meta) -> str:
         category = f"\n[[Category:{settings.commons_category}]]" if settings.commons_category else ""
         date = meta.decision_date or ""
-        source = meta.source_page_url or meta.pdf_url
+        source = meta.source_page_url
+        if meta.court == COURT:
+            from .scourt import official_source
+            source = official_source(source or meta.pdf_url)
+        if not source or any(c in source for c in '|{}[]<>\n\r'):
+            raise PublicJobError(code='case_mismatch')
         edition = meta.raw.get("source_edition", "결정문")
         document = edition if meta.court == COURT else '헌법재판소 결정문'
         case_name = pdf_wikitext(' '.join(meta.case_name.split()))

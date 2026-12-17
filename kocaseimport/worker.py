@@ -19,7 +19,7 @@ from .store import claim_next_job, update_job, init_db, cleanup_records, _connec
 from .errors import PublicJobError
 from .mediawiki import MediaWikiError
 from .config import settings
-from . import audit, database, store
+from . import audit, database, store, reviews, limits
 from .resources import cleanup_files, remove_partial_files
 
 
@@ -28,7 +28,17 @@ def run_forever() -> None:
     init_auth()
     holder = uuid.uuid4().hex
     leader = False
+    last_heartbeat = 0
+
+    def heartbeat():
+        nonlocal last_heartbeat
+        if time.monotonic() - last_heartbeat >= settings.worker_heartbeat_seconds:
+            if not store.renew_worker(holder):
+                raise store.LeaseLost()
+            last_heartbeat = time.monotonic()
+
     last_cleanup = 0
+    prefer_review = True
     def stop(signum, frame):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
@@ -44,15 +54,22 @@ def run_forever() -> None:
                     raise store.LeaseLost('worker lease expired')
                 if time.monotonic() - last_cleanup >= 60:
                     cleanup_auth()
-                    cleanup_files(settings)
+                    cleanup_files(settings, heartbeat)
                     cleanup_records()
                     audit.cleanup(settings)
                     last_cleanup = time.monotonic()
-                job = claim_next_job(holder)
-                if not job:
+                review = reviews.claim(settings, holder) if prefer_review else None
+                job = None if review else claim_next_job(holder)
+                if not job and not review and not prefer_review:
+                    review = reviews.claim(settings, holder)
+                if review:
+                    run_isolated(review, holder, review=True)
+                    prefer_review = False
+                elif job:
+                    run_isolated(job, holder)
+                    prefer_review = True
+                else:
                     time.sleep(2)
-                    continue
-                run_isolated(job, holder)
             except (database.DatabaseUnavailable, audit.AuditUnavailable, store.LeaseLost, BlockingIOError):
                 leader = False
                 logging.error('worker paused: storage or lease unavailable')
@@ -65,18 +82,21 @@ def run_forever() -> None:
                 pass  # The persistent lease expires without renewal.
 
 
-def _bounded_job(job):
+def _bounded_job(job, review=False):
     if job.get('worker_id'):
         store.execution.set((job['id'], job['worker_id']))
     resource.setrlimit(resource.RLIMIT_AS, (settings.job_memory_bytes, settings.job_memory_bytes))
     resource.setrlimit(resource.RLIMIT_CPU, (settings.job_timeout, settings.job_timeout))
-    run_job(job)
+    if review:
+        reviews.run(settings, job)
+    else:
+        run_job(job)
 
 
-def run_isolated(job, holder=None):
-    process = multiprocessing.get_context('fork').Process(target=_bounded_job, args=(job,))
+def run_isolated(job, holder=None, *, review=False):
+    process = multiprocessing.get_context('fork').Process(target=_bounded_job, args=(job, True) if review else (job,))
     process.start()
-    deadline = time.monotonic() + settings.job_timeout
+    deadline = time.monotonic() + (settings.review_timeout if review else settings.job_timeout)
     timed_out = False
     try:
         while process.is_alive():
@@ -95,6 +115,9 @@ def run_isolated(job, holder=None):
                 process.kill()
                 process.join()
         process.close()
+    if review:
+        reviews.fail_running(settings, job, '교정 시간 초과 또는 작업 중단. 최신 판을 확인하세요.')
+        return
     # A completed external write must never be relabelled by a stale worker.
     token = store.execution.set((job['id'], holder)) if holder else None
     try:
@@ -108,6 +131,11 @@ def run_isolated(job, holder=None):
 
 
 def run_job(job):
+    with limits.account(settings, job['owner_id']):
+        _run_job(job)
+
+
+def _run_job(job):
     try:
         def provider():
             store.assert_execution(job['id'])
@@ -116,6 +144,8 @@ def run_job(job):
             return token
         provider()  # Disconnected/expired jobs cannot run under a shared account.
         summary = json.loads(job.get('summary') or '{}')
+        if job.get('reuse_pdf') and not store.retained(job):
+            raise PublicJobError(code='law_cached' if summary.get('source') == 'law-text' else 'cached_pdf_missing')
         manifest = Pipeline(job["id"], token_provider=provider).run(
             job["case_number"],
             live=bool(job["live"]),
@@ -125,6 +155,11 @@ def run_job(job):
             prepared_manifest=job['payload'] if job.get('reuse_pdf') else None,
         )
         update_job(job["id"], status="done", step="complete", payload=manifest.to_dict())
+    except reviews.DraftPending as exc:
+        try:
+            reviews.wait_for_draft(settings, job, exc)
+        except (ResourceLimit, reviews.ReviewError):
+            fail_job(job['id'], 'draft_conflict')
     except LawChoices as exc:
         update_job(job['id'], status='choice', step='law_choice', payload={'choices': exc.choices})
     except (store.LeaseLost, database.DatabaseUnavailable):

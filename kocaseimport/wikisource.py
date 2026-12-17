@@ -68,7 +68,7 @@ class WikisourceBuilder:
     def serialize_page(body: str, username: str) -> str:
         # ProofreadPage's text/x-wiki serialization. Level 1 = Not proofread.
         return (
-            f'<noinclude><pagequality level="1" user="{username}" /><div class="pagetext">\n\n\n'
+            f'<noinclude><pagequality level="1" user="{escape(username, quote=True)}" /><div class="pagetext">\n\n\n'
             f'</noinclude>{body}<noinclude>\n\n\n</div></noinclude>'
         )
 
@@ -150,24 +150,41 @@ class WikisourceBuilder:
             '\n== 라이선스 ==\n{{PD-South Korea-exempt}}\n\n'
             f'[[분류:대한민국 {court_category(court)} 판례]]\n'
         )
-        options = self._lower_draft_options(title, meta.source_page_url) if lower else {'createonly': False}
-        self.client.edit_page(title, text, f"{court} 판례 초안 게시 (KoCaseImport)", **options)
+        existing = draft_revision(self.client, title)
+        if existing:
+            revid, old = existing
+            if old == text:
+                return title
+            markers = re.findall(r'^<!-- 원문: (.+?) -->$', old, re.M)
+            expected = escape(meta.source_page_url, quote=True)
+            if not expected or markers != [expected]:
+                raise PublicJobError(code='draft_conflict')
+            from .reviews import DraftPending
+            raise DraftPending(title, revid, old, text)
+        try:
+            self.client.edit_page(title, text, f"{court} 판례 초안 게시 (KoCaseImport)", createonly=True)
+        except MediaWikiError as exc:
+            if exc.code in ('editconflict','articleexists'):
+                raise PublicJobError(code='draft_conflict') from None
+            raise
         return title
 
-    def _lower_draft_options(self, title, source_url):
-        # The same docket can occur in several courts and in multiple decisions.
-        # Never follow redirects or overwrite a revision we did not verify.
-        data = self.client.get({'action': 'query', 'prop': 'revisions', 'titles': title,
-                                'rvslots': 'main', 'rvprop': 'ids|content|contentmodel', 'rvlimit': 1})
-        try:
-            page, = data['query']['pages']
-            if page.get('missing'):
-                return {'createonly': True}
-            rev = page['revisions'][0]
-            slot = rev['slots']['main']
-            if (slot['contentmodel'] == 'wikitext' and type(rev['revid']) is int and rev['revid'] > 0
-                    and re.findall(r'^<!-- 원문: (.+?) -->$', slot['content'], re.M) == [source_url]):
-                return {'createonly': False, 'baserevid': rev['revid']}
-        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-            pass
-        raise PublicJobError(code='draft_conflict')
+
+
+def draft_revision(client, title):
+    # Do not follow redirects or edit an unknown content model.
+    data = client.get({'action': 'query', 'prop': 'revisions', 'titles': title,
+                       'rvslots': 'main', 'rvprop': 'ids|content|contentmodel', 'rvlimit': 1})
+    try:
+        page, = data['query']['pages']
+        if page.get('missing') is True:
+            return None
+        rev = page['revisions'][0]
+        slot = rev['slots']['main']
+        if (not page.get('redirect') and slot['contentmodel'] == 'wikitext'
+                and type(rev['revid']) is int and rev['revid'] > 0 and isinstance(slot['content'], str)
+                and not slot['content'].lstrip().startswith('#')):
+            return rev['revid'], slot['content']
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        pass
+    raise PublicJobError(code='draft_conflict')

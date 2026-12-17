@@ -1,18 +1,16 @@
 from __future__ import annotations
-from difflib import unified_diff
 import hmac
 import json
+import ipaddress
 import secrets
 from pathlib import Path
-from itsdangerous import BadSignature, URLSafeTimedSerializer
-from requests import RequestException
 from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
 from .config import settings
 from . import auth, audit, history, database, page_review
-from .mediawiki import MediaWikiClient, MediaWikiError
+from . import limits, reviews
 from .store import (ResourceLimit, admin_recent_jobs, create_job, get_job, init_db, list_jobs,
-                    prepared_source, public_job, queue_choice, queue_publication, quota_status)
-from .utils import parse_case, import_case, resolve_job_pdf, resolve_job_text, wiki_page_url
+                    retained, prepared_source, public_job, queue_choice, queue_publication, quota_status)
+from .utils import parse_case, import_case, resolve_job_pdf, resolve_job_text
 from .courts import CONSTITUTIONAL, COURT_NAMES, canonical_court, document_url, law_document_id
 from .scourt import official_source
 
@@ -27,16 +25,43 @@ def create_app() -> Flask:
     app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SAMESITE='Lax', MAX_CONTENT_LENGTH=16384)
 
+    gate = limits.LocalGate()
+    trusted = tuple(ipaddress.ip_network(cidr) for cidr in settings.trusted_proxy_cidrs)
+    if any(net.prefixlen == 0 for net in trusted):
+        raise RuntimeError('모든 주소를 신뢰 프록시로 지정할 수 없습니다.')
+    groups = {'login':'login', 'callback':'callback', 'new_job':'submit', 'choose_case':'continue',
+              'publish_job':'continue', 'job_detail':'status', 'job_status':'status',
+              'job_text':'download', 'job_pdf':'download', 'confirm_delete':'history',
+              'delete_history':'history', 'admin_requests':'admin', 'review_page':'compare'}
+
     @app.before_request
     def load_session():
+        g.group = groups.get(request.endpoint, 'account' if request.endpoint else 'other')
+        g.identity = {'owner_id': None, 'csrf': ''}
+        if not gate.accept(bool(session.get('sid'))):
+            return '서비스가 혼잡합니다. 잠시 후 다시 시도하세요.', 503, {'Retry-After': '3'}
         g.identity = auth.get_session(session.get('sid'))
         if not g.identity:
             if 'sid' in session:
                 session.clear()
             g.identity = {'owner_id': None, 'csrf': session.get('csrf', '')}
 
+        if request.endpoint == 'review_page' and request.form.get('action') in ('apply','draft'):
+            g.group = 'apply'
+        uid = g.identity.get('owner_id')
+        if uid and request.endpoint:
+            limits.limit(settings, g.group, 'user:' + uid)
+        elif g.group in ('login', 'callback') and session.get('csrf'):
+            # Never trust a client-supplied forwarding header. Use the signed
+            # pre-login nonce and a shared ceiling even behind a common proxy.
+            network = limits.network_actor(request.remote_addr, request.headers.get('X-Forwarded-For'), trusted)
+            if network:
+                limits.limit(settings, 'network', 'pre:' + network)
+            limits.limit(settings, g.group, 'pre:' + session['csrf'])
+
     def csrf():
-        if not g.identity['csrf'] or not hmac.compare_digest(request.form.get('csrf', ''), g.identity['csrf']):
+        value = request.form.get('csrf', '')
+        if not g.identity['csrf'] or not value.isascii() or not hmac.compare_digest(value, g.identity['csrf']):
             abort(400)
 
     def require_user():
@@ -54,25 +79,24 @@ def create_app() -> Flask:
 
     def owned_job(job_id):
         require_user()
-        job = get_job(job_id)
+        job = get_job(job_id, owner_id=g.identity['owner_id'])
         if not job or job.get('owner_id') != g.identity['owner_id']:
             abort(404)
         return job
 
     def downloaded_pdf(job):
+        summary = json.loads(job.get('summary') or '{}')
+        if not summary.get('pdf_downloaded') or not retained(job):
+            return None
         if settings.db_backend == 'mariadb':
             from .persistence import verify_ready
             verify_ready(settings)
-        summary = json.loads(job.get('summary') or '{}')
-        if not summary.get('pdf_downloaded'):
-            return None
-        # Older completed jobs recorded the path only in the final manifest.
         filename = summary.get('pdf_filename') or Path(job['payload'].get('pdf_path', '')).name
         return resolve_job_pdf(settings.work_dir, job['id'], filename)
 
     def downloaded_text(job):
         summary = json.loads(job.get('summary') or '{}')
-        if summary.get('source') != 'law-text' or not summary.get('text_ready'):
+        if summary.get('source') != 'law-text' or not summary.get('text_ready') or not retained(job):
             return None
         if settings.db_backend == 'mariadb':
             from .persistence import verify_ready
@@ -80,7 +104,9 @@ def create_app() -> Flask:
         return resolve_job_text(settings.work_dir, job['id'])
 
     def render_job(job, error=None, status=200):
-        pdf_available = downloaded_pdf(job) is not None
+        data = json.loads(job.get('summary') or '{}')
+        pdf_available = bool(data.get('pdf_downloaded') and retained(job) and downloaded_pdf(job))
+        review = reviews.display(settings, job) if job['status'] in ('done','confirm') else None
         completed_dry_run = job['status'] == 'done' and not job['live']
         text_available = downloaded_text(job) is not None
         manifest_ready = prepared_source(json.loads(job.get('summary') or '{}'), job['payload'])
@@ -95,11 +121,12 @@ def create_app() -> Flask:
                 choices.append(dict(id=row['id'], court=row['court'], date=row['date'], name=row['name'],
                                     url=document_url(row['court'], row['id'])))
         return render_template(
-            'job.html', job=public_job(job), choices=choices, identity=g.identity, error=error,
+            'job.html', job=public_job(job), choices=choices, review=review,
+            status_version=version(job, review), unverified=data.get('pdf_verified') is False, identity=g.identity, error=error,
             pdf_available=pdf_available, text_available=text_available, source_url=source_url,
             live_enabled=settings.live_edits,
             completed_dry_run=completed_dry_run,
-            can_publish=completed_dry_run and (pdf_available or text_available) and manifest_ready and settings.live_edits,
+            can_publish=data.get("pdf_verified") is not False and completed_dry_run and (pdf_available or text_available) and manifest_ready and settings.live_edits,
             quota=quota_status(g.identity['owner_id']),
         ), status
 
@@ -115,6 +142,7 @@ def create_app() -> Flask:
 
     @app.after_request
     def private_response(response):
+        gate.record(settings, getattr(g, 'group', 'other'), response.status_code)
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Referrer-Policy'] = 'no-referrer'
         response.headers['X-Content-Type-Options'] = 'nosniff'
@@ -166,6 +194,9 @@ def create_app() -> Flask:
         live = request.form.get('live') == '1'
         if live and not settings.live_edits:
             return home('현재는 Dry-run만 사용할 수 있습니다.'), 400
+        # The final transaction checks the quota again to avoid admission races.
+        from .store import preflight
+        preflight(g.identity['owner_id'], live)
         # Check the bound grant before queuing, never trust form owner/token fields.
         try:
             auth.access_token(g.identity['auth_id'], g.identity['owner_id'])
@@ -188,6 +219,10 @@ def create_app() -> Flask:
                 if not doc_id:
                     return home('국가법령정보센터에서 판례는 precSeq, 헌재결정례는 detcSeq가 포함된 원문 주소를 입력하세요.'), 400
                 pdf_url = document_url(court, doc_id)
+        elif source == 'ccourt' and pdf_url:
+            from .ccourt import CCourtClient
+            if not CCourtClient._official(pdf_url):
+                return home('헌법재판소의 공식 HTTPS PDF 주소를 확인하세요.'), 400
         elif requested == 'auto' and not pdf_url:
             # Do not lose the user's automatic fallback preference in the worker queue.
             source = 'auto'
@@ -196,8 +231,24 @@ def create_app() -> Flask:
                                owner_id=g.identity['owner_id'], auth_id=g.identity['auth_id'],
                                owner_name=g.identity['username'])
         except ResourceLimit as e:
-            return home(str(e)), 429, {'Retry-After': str(e.retry_after)}
+            return throttled(e)
         return redirect(url_for('job_detail', job_id=job_id))
+
+    def version(job, review):
+        # Per-page log lines are private and must not cause full-page reloads.
+        return f"{job['status']}/{job['step']}/{review['state'] if review else ''}"
+
+    @app.get('/jobs/<job_id>/status')
+    def job_status(job_id):
+        require_user()
+        with database.connect(settings) as con:
+            job = con.execute('SELECT status,step FROM jobs WHERE id=? AND owner_id=?',
+                              (job_id, g.identity['owner_id'])).fetchone()
+            if not job:
+                abort(404)
+            row = con.execute('SELECT state FROM guard_reviews WHERE job_id=? AND expires>?',
+                              (job_id, con.now())).fetchone()
+        return {'version': version(job, row)}
 
     @app.get('/jobs/<job_id>')
     def job_detail(job_id):
@@ -214,8 +265,7 @@ def create_app() -> Flask:
             queued = queue_choice(job_id, request.form.get('doc_id', ''), owner_id=g.identity['owner_id'],
                                   auth_id=g.identity['auth_id'], owner_name=g.identity['username'])
         except ResourceLimit as e:
-            html, status = render_job(job, str(e), 429)
-            return html, status, {'Retry-After': str(e.retry_after)}
+            return throttled(e)
         if not queued:
             return render_job(job, '선택이 유효하지 않거나 만료됐습니다. 판례를 다시 조회하세요.', 409)
         return redirect(url_for('job_detail', job_id=job_id))
@@ -231,6 +281,8 @@ def create_app() -> Flask:
             return render_job(job, '현재 실제 게시가 비활성화되어 있습니다.', 400)
         if job['live'] or job['status'] != 'done':
             return render_job(job, '완료된 Dry-run 작업만 이어서 게시할 수 있습니다.', 400)
+        if json.loads(job.get('summary') or '{}').get('pdf_verified') is False:
+            return render_job(job, '사건번호를 확인하지 못한 PDF는 게시할 수 없습니다.', 409)
         if json.loads(job.get('summary') or '{}').get('source') == 'law-text':
             if downloaded_text(job) is None:
                 return render_job(job, '확인했던 판례 전문이 만료되었습니다. 새 작업으로 다시 확인해 주세요.', 400)
@@ -241,8 +293,7 @@ def create_app() -> Flask:
             queued = queue_publication(job_id, owner_id=g.identity['owner_id'], auth_id=g.identity['auth_id'],
                                        owner_name=g.identity['username'])
         except ResourceLimit as e:
-            html, status = render_job(job, str(e), 429)
-            return html, status, {'Retry-After': str(e.retry_after)}
+            return throttled(e)
         if not queued:
             return render_job(job, '게시 준비 자료가 없습니다. 새 작업으로 다시 확인해 주세요.', 400)
         return redirect(url_for('job_detail', job_id=job_id))
@@ -251,68 +302,23 @@ def create_app() -> Flask:
     def review_page(job_id):
         job = owned_job(job_id)
         csrf()
-        manifest = job['payload']
-        if job['status'] != 'done' or not job['live'] or not manifest.get('commons_filename'):
-            abort(404)
-        number = request.form.get('page', type=int)
-        if not number or not 1 <= number <= min(manifest.get('page_count', 0), settings.max_pdf_pages):
-            abort(400)
         action = request.form.get('action', 'compare')
-        if action not in ('compare', 'apply'):
+        number = request.form.get('page', type=int)
+        if action not in ('compare', 'apply', 'draft'):
             abort(400)
-        if action == 'apply' and not settings.live_edits:
+        if action != 'compare' and not settings.live_edits:
             abort(403)
-        title = f"페이지:{manifest['commons_filename']}/{number}"
-        signer = URLSafeTimedSerializer(settings.secret_key, salt='page-review')
-        owner = g.identity['owner_id']
-        expected = None
-        if action == 'apply':
-            try:
-                expected = signer.loads(request.form.get('review', ''), max_age=1800)
-            except BadSignature:
-                return render_job(job, '비교 화면이 만료되었거나 유효하지 않습니다. 다시 비교해 주세요.', 409)
-        wiki = MediaWikiClient(settings.wikisource_api,
-                               token_provider=lambda: auth.access_token(g.identity['auth_id'], owner))
+        if action != 'draft':
+            manifest = job['payload']
+            if job['status'] != 'done' or not job['live'] or not manifest.get('commons_filename'):
+                abort(404)
+            if not number or not 1 <= number <= min(manifest.get('page_count', 0), settings.max_pdf_pages):
+                abort(400)
         try:
-            revid, content = page_review.read_revision(wiki, title, settings)
-            new = page_review.proposed_body(downloaded_pdf(job), manifest, number, settings)
-            stamp = page_review.review_stamp(job_id, owner, number, revid, new)
-            old = content['body']
-            if action == 'apply':
-                if expected != stamp:
-                    return render_job(job, '비교한 뒤 문서나 추출문이 바뀌었습니다. 최신 판과 다시 비교해 주세요.', 409)
-                if old != new:
-                    audit.record(settings, 'page_edit_requested', actor_id=owner,
-                                 actor_name=g.identity['username'], job=job)
-                    content['body'] = new
-                    content['level'] = {'level': 1, 'user': g.identity['username']}
-                    wiki.edit_page(title, json.dumps(content, ensure_ascii=False),
-                                   '공식 PDF 추출문 대조 후 본문 교체 (KoCaseImport)',
-                                   contentformat='application/json', createonly=False, baserevid=revid)
-                    flash(f'{number}쪽에 PDF 추출문을 반영했습니다.')
-                else:
-                    flash(f'{number}쪽의 본문이 이미 추출문과 같습니다.')
-                return redirect(url_for('job_detail', job_id=job_id))
-            before, after = old.splitlines(), new.splitlines()
-            diff = None
-            if max(len(before), len(after)) <= 1000:
-                diff = '\n'.join(unified_diff(before, after, '기존 본문', 'PDF 추출문', lineterm=''))
-            return render_template('page_review.html', identity=g.identity, title=title, number=number,
-                                   page_url=wiki_page_url(settings.wikisource_api, title), job_id=job_id,
-                                   old=old, new=new, diff=diff, revid=revid, review=signer.dumps(stamp),
-                                   live_enabled=settings.live_edits)
-        except page_review.ReviewError as error:
-            return render_job(job, str(error), error.status)
-        except auth.AuthError:
-            return render_job(job, '로그인이 만료되었습니다. 다시 로그인해 주세요.', 401)
-        except MediaWikiError as error:
-            if error.code in {'editconflict', 'pagedeleted', 'missingtitle', 'articleexists'}:
-                return render_job(job, '위키문헌 문서가 바뀌었습니다. 다시 비교해 주세요.', 409)
-            return render_job(job, '위키문헌에서 요청을 처리하지 못했습니다. 로그인과 편집 권한을 확인해 주세요.', 502)
-        except RequestException:
-            return render_job(job, '위키문헌 연결이 끊겼습니다. 현재 판을 다시 확인해 주세요.', 502)
-        finally:
-            wiki.s.close()
+            reviews.enqueue(settings, job_id, g.identity, action, number, request.form.get('review', ''))
+        except page_review.ReviewError as e:
+            return render_job(job, str(e), e.status)
+        return redirect(url_for('job_detail', job_id=job_id))
 
     @app.get('/jobs/<job_id>/text')
     def job_text(job_id):
@@ -320,6 +326,7 @@ def create_app() -> Flask:
         path = downloaded_text(job)
         if path is None:
             abort(404)
+        limits.limit(settings, 'transfer', 'user:' + g.identity['owner_id'], path.stat().st_size)
         return send_file(path, mimetype='text/plain', as_attachment=True,
                          download_name=f"{job['case_number']}.txt", conditional=False, etag=False, max_age=0)
 
@@ -328,6 +335,7 @@ def create_app() -> Flask:
         path = downloaded_pdf(owned_job(job_id))
         if path is None:
             abort(404)
+        limits.limit(settings, 'transfer', 'user:' + g.identity['owner_id'], path.stat().st_size)
         return send_file(path, mimetype='application/pdf', as_attachment=True,
                          download_name=path.name, conditional=False, etag=False, max_age=0)
 
@@ -374,9 +382,14 @@ def create_app() -> Flask:
         audit.record(settings, 'admin_view', actor_id=g.identity['owner_id'], actor_name=g.identity['username'])
         rows, older = audit.read_events(settings, before=int(before) if before else None,
                                         actor_id=actor_id, case_number=case_number)
-        return render_template('admin.html', identity=g.identity, events=rows, older=older,
+        gate.record(settings, None, 0, force=True)
+        return render_template('admin.html', metrics=limits.snapshot(settings), identity=g.identity, events=rows, older=older,
                                actor_id=actor_id, case_number=case_number,
                                current_jobs=admin_recent_jobs() if not before and not actor_id and not case_number else [])
+
+    @app.errorhandler(ResourceLimit)
+    def throttled(error):
+        return str(error), 503 if isinstance(error, limits.Busy) else 429, {'Retry-After': str(error.retry_after)}
 
     @app.errorhandler(database.DatabaseUnavailable)
     def database_failure(error):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, parse_qs, urlsplit
 
 from .courts import CONSTITUTIONAL, SUPREME, canonical_court
 
@@ -151,8 +151,21 @@ def _job_file(work_dir, job_id, filename):
 
 
 def is_official_ccourt_url(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return host == "ccourt.go.kr" or host.endswith(".ccourt.go.kr")
+    if not isinstance(url, str) or not 0 < len(url) <= 4096 or re.search(r'[\x00-\x20\x7f\\#]', url):
+        return False
+    try:
+        p = urlsplit(url)
+        if (p.scheme != 'https' or p.port not in (None, 443) or p.username is not None
+                or p.password is not None or p.fragment):
+            return False
+        if p.hostname == 'isearch.ccourt.go.kr' and p.path in ('/downloadEX.do','/download.do'):
+            args = parse_qs(p.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+            token = args.get('filePath', [''])[0]
+            return bool(token and not re.search(r'[\x00-\x1f\x7f\\]|(?:^|/)\.\.(?:/|$)', token))
+        return (p.hostname in {'ccourt.go.kr', 'www.ccourt.go.kr', 'isearch.ccourt.go.kr'}
+                and not p.query and bool(re.fullmatch(r'/(?:[\w-]+/)*[\w.-]+\.pdf', p.path, re.I)))
+    except (ValueError, UnicodeError):
+        return False
 
 
 def clean_extracted_text(text: str) -> str:

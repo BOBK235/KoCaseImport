@@ -218,10 +218,11 @@ def test_refresh_rotation_and_session_expiry(env):
 def test_per_user_mediawiki_token_and_no_shared_fallback(env,monkeypatch):
     provider=Mock(return_value='USER-TOKEN')
     client=mediawiki.MediaWikiClient('https://commons.wikimedia.org/w/api.php',token_provider=provider)
-    response=Mock()
-    response.json.return_value={'query':{'tokens':{'csrftoken':'csrf-token'}}}
+    response=Mock(status_code=200, headers={})
+    response.iter_content.return_value=[b'{"query":{"tokens":{"csrftoken":"csrf-token"}}}']
     client.s.get=Mock(return_value=response)
-    posted=Mock();posted.json.return_value={'edit':{'result':'Success'}}
+    posted=Mock(status_code=200, headers={})
+    posted.iter_content.return_value=[b'{"edit":{"result":"Success"}}']
     client.s.post=Mock(return_value=posted)
     monkeypatch.setattr(mediawiki.time,'sleep',lambda _: None)
     client.edit_page('test','text','summary')
@@ -265,7 +266,9 @@ def test_pipeline_summary_and_both_wikis_use_owner(env,monkeypatch):
         def __init__(self,on_case):self.on_case=on_case
         def pdf_candidates(self,*args,**kwargs):
             self.on_case()
-            yield CaseMetadata(case_number='2016헌나1',case_name='사건',raw={'source_edition':'판례집'})
+            yield CaseMetadata(case_number='2016헌나1',case_name='사건',raw={'source_edition':'판례집'},
+                               doc_id='48728_010300', pdf_url='https://isearch.ccourt.go.kr/downloadEX.do?filePath=fixture',
+                               source_page_url='https://isearch.ccourt.go.kr/view.do?idx=00&docId=48728_010300')
         def download_pdf(self,meta,dest):
             dest.parent.mkdir(parents=True,exist_ok=True)
             writer=PdfWriter();writer.add_blank_page(100,100);writer.write(dest)
@@ -300,6 +303,9 @@ def completed_dry_run(client, monkeypatch):
     from kocaseimport.models import CaseMetadata
     court = Mock()
     court.pdf_candidates.return_value = [CaseMetadata(case_number='2016헌나1', case_name='확인한 사건',
+                                             doc_id='48728_010300',
+                                             pdf_url='https://isearch.ccourt.go.kr/downloadEX.do?filePath=test',
+                                             source_page_url='https://isearch.ccourt.go.kr/view.do?idx=00&docId=48728_010300',
                                              raw={'source_edition': '판례집'})]
     def download(meta, dest):
         writer = PdfWriter(); writer.add_blank_page(100, 100); writer.write(dest)
@@ -377,6 +383,7 @@ def test_dry_run_continues_once_with_same_pdf_and_incremental_links(env, monkeyp
             assert path.read_bytes() == original_bytes
             uploads.append(name)
             return {'upload': {'result': 'Success', 'filename': filename}}
+        def get(self,params): return {'query':{'pages':[{'missing':True}]}}
         def get_page_source(self, title): return ''
         def user_name(self): return 'alice'
         def edit_page(self, title, text, *args, **kwargs):
@@ -545,23 +552,33 @@ def test_review_requires_owner_preview_and_current_revision(env, monkeypatch):
     assert alice.post(url, data={**form, 'page': 2}, base_url=BASE).status_code == 400
     wiki = Mock(spec=mediawiki.MediaWikiClient)
     wiki.s = Mock()
-    monkeypatch.setattr(web, 'MediaWikiClient', lambda api, token_provider: wiki if token_provider() == 'access-alice' else None)
+    monkeypatch.setattr(web.reviews, 'MediaWikiClient', lambda api, token_provider: wiki if token_provider() == 'access-alice' else None)
     monkeypatch.setattr(web.page_review, 'extract_page_text', lambda *args: '헌법상 수도의 개념')
     original = {'header': '머리글', 'footer': '각주', 'body': '현법상 수도의 개념',
                 'level': {'level': 3, 'user': 'Other'}}
     revision = {'revid': 11, 'slots': {'main': {'contentmodel': 'proofread-page',
                                                 'content': json.dumps(original)}}}
     wiki.get.return_value = {'query': {'pages': [{'revisions': [revision]}]}}
-    compare = alice.post(url, data=form, base_url=BASE)
+    assert store.acquire_worker('test')
+    def queue_and_read():
+        response = alice.post(url, data=form, base_url=BASE)
+        assert response.status_code == 302
+        task = web.reviews.claim(web.settings, 'test')
+        assert task
+        web.reviews.run(web.settings, task)
+        return alice.get(response.location, base_url=BASE)
+    compare = queue_and_read()
     assert compare.status_code == 200 and '-현법상' in compare.text and '+헌법상' in compare.text
     wiki.edit_page.assert_not_called()
     form.update(action='apply', review=re.search(r'name="review" value="([^"]+)"', compare.text)[1])
     revision['revid'] = 12
-    assert alice.post(url, data=form, base_url=BASE).status_code == 409
+    assert '바뀌었습니다' in queue_and_read().text
     wiki.edit_page.assert_not_called()
-    compare = alice.post(url, data={**form, 'action': 'compare'}, base_url=BASE)
+    form['action'] = 'compare'
+    compare = queue_and_read()
+    form['action'] = 'apply'
     form['review'] = re.search(r'name="review" value="([^"]+)"', compare.text)[1]
-    assert alice.post(url, data=form, base_url=BASE).status_code == 302
+    assert '반영을 완료' in queue_and_read().text
     edit = wiki.edit_page.call_args
     assert edit.args[0] == '페이지:공용 이름.pdf/1' and edit.kwargs['baserevid'] == 12
     assert json.loads(edit.args[1]) == {**original, 'body': '헌법상 수도의 개념',
@@ -584,6 +601,7 @@ def test_law_text_download_and_publish_verified_dry_run(env, monkeypatch):
     lookup = Mock(return_value=(case, body))
     monkeypatch.setattr(pipeline.SupremeCourtClient, 'judgment', lookup)
     wiki = Mock()
+    wiki.get.return_value = {'query':{'pages':[{'missing':True}]}}
     create_wiki = Mock(return_value=wiki)
     monkeypatch.setattr(pipeline, 'MediaWikiClient', create_wiki)
     job = enqueue(alice, case_number='2021도3451', source='law-text', pdf_url=case.source_page_url + '#top')
@@ -639,6 +657,7 @@ def test_auto_pdf_absent_uses_only_verified_text_and_resumes(env, monkeypatch):
     pdf = Mock(side_effect=PublicJobError(code='scourt_missing'))
     monkeypatch.setattr(pipeline.SupremeCourtClient, 'pdf_candidates', pdf)
     wiki = Mock()
+    wiki.get.return_value = {'query':{'pages':[{'missing':True}]}}
     create = Mock(return_value=wiki)
     monkeypatch.setattr(pipeline, 'MediaWikiClient', create)
     job = enqueue(user, case_number='2021도3451')

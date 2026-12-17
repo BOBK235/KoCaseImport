@@ -81,6 +81,7 @@ def main():
     init.add_argument('--resume', action='store_true', help='데이터가 없는 초기화 실패 DB만 이어서 초기화')
     sub.add_parser('import').add_argument('archive')
     sub.add_parser('check')
+    sub.add_parser('security-setup', help='기존 DB 설정을 확인하고 없는 보안 테이블만 추가')
     sub.add_parser('diagnose')
     law_check = sub.add_parser('law-check', help='법제처 판례 목록과 본문을 읽기 전용으로 확인')
     check_mode = law_check.add_mutually_exclusive_group()
@@ -110,7 +111,14 @@ def main():
             print('기존 인증을 무효화했습니다. 다시 로그인해야 합니다.')
         else:
             persistence.verify_ready(settings)
+            if args.command == 'security-setup':
+                from .limits import install
+                install(settings)
+                print('사용량·공간·교정 테이블 준비 완료')
             with database.connect(settings) as con:
+                cipher = con.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'").fetchone()
+                print('DB TLS 연결', '사용' if cipher and cipher[1] else '미사용',
+                      '인증서 검증', '활성' if settings.db_ssl_ca else '미설정')
                 counts = {t: con.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] for t in migration.TABLES}
                 used = con.execute('SELECT used_bytes,max_bytes FROM storage_budget WHERE id=1').fetchone()
                 print('DB·키·영속 폴더 확인 완료:', counts, 'logical_bytes=', tuple(used))

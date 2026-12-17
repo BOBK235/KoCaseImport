@@ -17,8 +17,8 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     try:
         children.append(subprocess.Popen([sys.executable, '-m', 'kocaseimport.worker'], start_new_session=True))
-        children.append(subprocess.Popen([sys.executable, '-m', 'gunicorn', '--workers', '1',
-                        '--bind', '0.0.0.0:8000', '--forwarded-allow-ips=*',
+        children.append(subprocess.Popen([sys.executable, '-m', 'gunicorn', '--no-control-socket', '--workers', '2', '--timeout', '35', '--limit-request-line', '4094',
+                        '--bind', '0.0.0.0:8000', '--forwarded-allow-ips=127.0.0.1,::1',
                         'kocaseimport.app:create_app()'], start_new_session=True))
         while all(p.poll() is None for p in children):
             time.sleep(0.5)

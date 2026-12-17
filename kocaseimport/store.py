@@ -84,6 +84,8 @@ def acquire_worker(holder):
             con.execute("UPDATE runtime_lease SET holder=?,expires=? WHERE name='worker'", (holder, now + settings.worker_lease_seconds))
         else:
             con.execute("INSERT INTO runtime_lease VALUES('worker',?,?)", (holder, now + settings.worker_lease_seconds))
+        from . import reviews
+        reviews.recover(con, now)
         # We own the sole worker lease. Interrupted jobs are never re-queued;
         # an external upload may already have succeeded just before a crash.
         for row in con.execute("SELECT id,case_number,owner_id,live,summary,step FROM jobs WHERE status='running'"):
@@ -141,6 +143,20 @@ def _check_queue(con, owner_id):
         raise ResourceLimit('동시에 대기·실행할 수 있는 작업은 3건입니다. 기존 작업 완료 후 다시 시도하세요.')
 
 
+def preflight(owner_id, live):
+    with _connect() as con:
+        _check_queue(con, owner_id)
+        if owner_id in settings.admin_user_ids:
+            return
+        now = con.now()
+        for kind in (('prepare', 'publish') if live else ('prepare',)):
+            count, first = con.execute('SELECT COUNT(*),MIN(created_at) FROM admissions WHERE owner_id=? AND kind=? AND created_at>?',
+                                       (owner_id, kind, now-settings.quota_window)).fetchone()
+            if count >= settings.quota_limit:
+                raise ResourceLimit('limit 도달 · 최근 24시간 한도를 모두 사용했습니다.',
+                                    math.ceil(first+settings.quota_window-now))
+
+
 def quota_status(owner_id):
     with _connect() as con:
         now = con.now()
@@ -159,13 +175,16 @@ def _connect(*, timeout=5):
 
 
 def init_db() -> None:
+    from . import limits
     if settings.db_backend == 'mariadb':
         from .persistence import verify_ready
         verify_ready(settings)
+        limits.install(settings)
         return
     with _connect() as con:
         migrating_quota = not con.execute("SELECT 1 FROM sqlite_master WHERE name='admissions'").fetchone()
         con.executescript(SCHEMA)
+        limits.install(settings)
         con.begin()
         columns = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
         for name, definition in (("owner_id", "TEXT"), ("auth_id", "TEXT"),
@@ -194,6 +213,10 @@ def create_job(case_number: str, live: bool, pdf_url_override: str = "", *, owne
         con.begin()
         now = con.now()
         _check_queue(con, owner_id)
+        if con.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= settings.max_job_records:
+            # Under pressure free only the oldest completed, non-retained records.
+            con.bounded_delete('jobs', "status IN ('done','failed') AND updated_at<=? ORDER BY updated_at",
+                               (now-settings.pdf_retention,), 20)
         if con.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= settings.max_job_records:
             raise ResourceLimit('서버의 작업 보관 한도에 도달했습니다. 잠시 후 다시 시도하세요.')
         _reserve_admission(con, job_id, owner_id, 'prepare', now)
@@ -241,8 +264,18 @@ def queue_choice(job_id, doc_id, *, owner_id, auth_id, owner_name):
     return True
 
 
-def prepared_source(summary, payload):
+def retained(job, now=None):
+    summary = json.loads(job.get('summary') or '{}')
     if summary.get('pdf_expired'):
+        return False
+    if 'retain_until' in summary:
+        return (time.time() if now is None else now) < summary['retain_until']
+    return (job['status'] in ('pending','running') or
+            (time.time() if now is None else now) < job['updated_at'] + settings.pdf_retention)
+
+
+def prepared_source(summary, payload):
+    if summary.get('pdf_expired') or summary.get('pdf_verified') is False:
         return False
     if summary.get('source') == 'law-text':
         case = payload.get('case') or {}
@@ -266,24 +299,28 @@ def queue_publication(job_id: str, *, owner_id: str, auth_id: str, owner_name: s
             return False
         summary = json.loads(row['summary'] or '{}')
         payload = json.loads(row['payload'] or '{}')
-        if not prepared_source(summary, payload):
+        if not prepared_source(summary, payload) or not retained(dict(row), con.now()):
             return False
         _check_queue(con, owner_id)
         _reserve_admission(con, job_id, owner_id, 'publish', con.now())
+        summary.setdefault('retain_until', row['updated_at'] + settings.pdf_retention)
         summary['dry_run'] = False
         con.execute(
             "UPDATE jobs SET live=1,reuse_pdf=1,status='pending',step='queued',auth_id=?,"
             "summary=?,error='',updated_at=? WHERE id=?",
-            (auth_id, json.dumps(summary, ensure_ascii=False), time.time(), job_id),
+            (auth_id, json.dumps(summary, ensure_ascii=False), con.now(), job_id),
         )
         audit.record(settings, 'publication_requested', actor_id=owner_id, actor_name=owner_name,
                      job={**dict(row), 'live': True}, state='pending')
     return True
 
 
-def get_job(job_id: str) -> dict[str, Any] | None:
+def get_job(job_id: str, *, owner_id: str | None = None) -> dict[str, Any] | None:
     with _connect() as con:
-        row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if owner_id is not None:
+            row = con.execute("SELECT * FROM jobs WHERE id=? AND owner_id=?", (job_id, owner_id)).fetchone()
+        else:
+            row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     if not row:
         return None
     d = dict(row)
@@ -296,7 +333,7 @@ def get_job(job_id: str) -> dict[str, Any] | None:
 
 def list_jobs(owner_id: str, limit: int = 30) -> list[dict[str, Any]]:
     with _connect() as con:
-        rows = con.execute("SELECT * FROM jobs WHERE owner_id=? ORDER BY created_at DESC LIMIT ?", (owner_id, limit)).fetchall()
+        rows = con.execute("SELECT id,case_number,status,step,live,summary,created_at,updated_at FROM jobs WHERE owner_id=? ORDER BY created_at DESC LIMIT ?", (owner_id, limit)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -326,6 +363,9 @@ def cleanup_records():
     with _connect() as con:
         con.begin()
         now = con.now()
+        from . import limits, reviews
+        reviews.expire(con, now)
+        limits.cleanup(con, now)
         con.bounded_delete('admissions', 'created_at<=?', (now-settings.quota_window,), 500)
         con.bounded_delete('jobs', "status='choice' AND created_at<=?",
                            (now-min(settings.quota_window, settings.job_retention),), 100)
@@ -369,7 +409,7 @@ def append_log(job_id: str, message: str) -> None:
 
 
 def update_summary(job_id: str, **fields) -> None:
-    allowed = {"case_confirmed", "source", "court", "decision_date", "law_id", "fallback", "text_ready", "pdf_downloaded", "page_count", "pdf_filename", "edition", "dry_run",
+    allowed = {"pdf_verified", "retain_until", "case_confirmed", "source", "court", "decision_date", "law_id", "fallback", "text_ready", "pdf_downloaded", "page_count", "pdf_filename", "edition", "dry_run",
                "commons_title", "commons_reused", "wikisource_title"}
     with _connect() as con:
         con.begin()
@@ -437,6 +477,10 @@ def public_job(job: dict) -> dict:
         pdf = '전문 수신 완료' if data.get('text_ready') else ('완료되지 않음' if status == 'failed' else '전문 조회 중')
         if data.get('pdf_expired'):
             pdf += ' · 보관 기간 만료'
+    if data.get('pdf_verified') is False:
+        case = '사건 조회 완료 · PDF 일치 미확인'
+    if status == 'confirm':
+        case = '기존 초안 교체 확인 필요'
     if status == 'choice':
         case, pdf = '판례 선택 필요', '선택 대기 중'
         if not dry_run:
@@ -458,7 +502,7 @@ def public_job(job: dict) -> dict:
             "wikisource_status": '위키문헌 업로드 완료' if wikisource_title else ('처리 중' if status == 'running' and (commons_title or (text_only and job['step'] == 'main_page')) else waiting),
             "wikisource_url": wiki_page_url(settings.wikisource_api, wikisource_title) if wikisource_title else '',
             "failure": failure,
-            "refresh": status in {"pending", "running"}, "can_delete": status in {'done', 'failed', 'choice'}}
+            "refresh": status in {"pending", "running"}, "can_delete": status in {'done', 'failed', 'choice', 'confirm'}}
 
 
 def admin_recent_jobs(limit=100):

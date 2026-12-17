@@ -255,7 +255,8 @@ def diagnose(cfg):
             cur.execute(f'USE `{cfg.db_name}`')
             tables = _tables(cur)
             expected = {re.search(r'CREATE TABLE IF NOT EXISTS (\w+)', sql)[1] for sql in SCHEMA}
-            report['unexpected_tables'] = len(set(tables)-expected)
+            from .limits import TABLES
+            report['unexpected_tables'] = len(set(tables)-expected-set(TABLES))
             report['rows'] = {}
             for table in sorted(set(tables) & expected):
                 cur.execute(f'SELECT COUNT(*) FROM `{table}`')

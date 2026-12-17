@@ -30,7 +30,7 @@ def finish(client, cfg, **kwargs):
 def test_selected_history_deletion_removes_db_artifacts_but_not_quota(env):
     app, _, cfg = env
     alice = app.test_client(); login(alice, 'alice')
-    first, second = finish(alice, cfg, pdf_url='https://ccourt.go.kr/PRIVATE-URL'), finish(alice, cfg)
+    first, second = finish(alice, cfg, pdf_url='https://ccourt.go.kr/PRIVATE-URL.pdf'), finish(alice, cfg)
     preview = alice.post('/jobs/delete/confirm', data={'csrf': csrf(alice), 'job_ids': [first, second]}, base_url=BASE)
     assert preview.status_code == 200 and first in preview.text and second in preview.text
     assert store.get_job(first) and (cfg.work_dir/first/'test.pdf').exists()

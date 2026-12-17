@@ -30,6 +30,8 @@ class Settings:
     db_user: str = _db_user
     db_password: str = field(default=os.getenv('KOCASE_DB_PASSWORD', os.getenv('TOOL_TOOLSDB_PASSWORD', '')), repr=False)
     db_name: str = os.getenv('KOCASE_DB_NAME', _db_user + '__kocaseimport' if _db_user else '')
+    db_require_tls: bool = _bool('KOCASE_DB_REQUIRE_TLS', False)
+    trusted_proxy_cidrs: tuple[str, ...] = tuple(x.strip() for x in os.getenv('KOCASE_TRUSTED_PROXY_CIDRS','').split(',') if x.strip())
     db_ssl_ca: str = os.getenv('KOCASE_DB_SSL_CA', '')
     db_socket: str = os.getenv('KOCASE_DB_SOCKET', '')
     state_dir: Path | None = Path(_state) if _state else None
@@ -42,7 +44,7 @@ class Settings:
     live_edits: bool = _bool("KOCASE_LIVE_EDITS", False)
     user_agent: str = os.getenv(
         "KOCASE_USER_AGENT",
-        "KoCaseImport/0.4.0 (https://ko.wikisource.org/)"
+        "KoCaseImport/0.4.1 (https://ko.wikisource.org/)"
     )
 
     ccourt_service_key: str = field(default=os.getenv("CCOURT_SERVICE_KEY", ""), repr=False)
@@ -99,6 +101,9 @@ class Settings:
     max_auth_records: int = 5000
     max_user_sessions: int = 10
     max_pdf_bytes: int = 50 * 1024 * 1024
+    max_owner_bytes: int = 256 * 1024 * 1024
+    review_timeout: int = 90
+    max_pending_reviews: int = 20
     max_work_bytes: int = 1024 * 1024 * 1024
     max_pdf_pages: int = 500
     pdf_retention: int = 24 * 3600

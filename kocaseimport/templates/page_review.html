@@ -1,21 +1,22 @@
-{% extends 'base.html' %}
-{% block title %}{{ number }}쪽 본문 비교 · KoCaseImport{% endblock %}
-{% block content %}
-<h1>{{ number }}쪽 본문 비교</h1>
-<p><a href="{{ page_url }}" target="_blank" rel="noopener noreferrer">{{ title }}</a> · 비교 기준 판 {{ revid }}</p>
-{% if old == new %}
-<p>현재 위키문헌 본문과 PDF 추출문이 같습니다.</p>
+<section>
+{% set draft = review.kind == 'draft' %}
+<h2>{{ '기존 초안 교체 확인' if draft else '쪽별 교정 결과' }}</h2>
+{% if review.state in ('pending','running') %}
+<p role="status">요청을 처리 중입니다. 완료되면 이 화면에 결과가 표시됩니다.</p>
+{% elif review.state == 'ready' %}
+<p><a href="{{ review.url }}" target="_blank" rel="noopener noreferrer">{{ review.title }}</a> · 비교 기준 판 {{ review.revid }}</p>
+{% if review.old == review.new %}<p>기존 내용과 같습니다.</p>
 {% else %}
-{% if diff %}<h2>바뀌는 줄</h2><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ diff }}</pre>{% endif %}
-<details{% if not diff %} open{% endif %}><summary>현재 위키문헌 본문</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ old }}</pre></details>
-<details{% if not diff %} open{% endif %}><summary>공식 PDF 추출문</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ new }}</pre></details>
+{% if review.diff %}<h3>바뀌는 줄</h3><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ review.diff }}</pre>{% endif %}
+{% for label, value in [('현재 내용',review.old), ('변경할 내용',review.new)] %}
+<details{% if not review.diff %} open{% endif %}><summary>{{ label }}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ value }}</pre></details>
+{% endfor %}
 {% if live_enabled %}
-<form method="post" action="{{ url_for('review_page', job_id=job_id) }}">
+<form method="post" action="{{ url_for('review_page',job_id=job.id) }}">
 <input type="hidden" name="csrf" value="{{ identity.csrf }}">
-<input type="hidden" name="page" value="{{ number }}"><input type="hidden" name="review" value="{{ review }}">
-<p>반영하면 이 쪽의 본문 전체를 PDF 추출문으로 교체하고 교정 상태를 ‘교정 안 됨’으로 설정합니다. 머리글과 바닥글은 보존합니다.</p>
-<button name="action" value="apply" type="submit">내 계정으로 {{ number }}쪽에 반영</button>
-</form>
-{% endif %}{% endif %}
-<p><a href="{{ url_for('job_detail', job_id=job_id) }}">작업 결과로 돌아가기</a></p>
-{% endblock %}
+<input type="hidden" name="page" value="{{ review.number }}"><input type="hidden" name="review" value="{{ review.signature }}">
+<p>{% if draft %}이전에 편집한 내용이 사라질 수 있습니다. 양쪽을 검토한 뒤 30분 안에 승인하세요. 승인 전에는 기존 초안을 유지합니다.{% else %}{{ review.number }}쪽의 본문을 교체하고 교정 상태를 ‘교정 안 됨’으로 설정합니다. 머리글과 바닥글은 보존합니다.{% endif %}</p>
+<button name="action" value="{{ 'draft' if draft else 'apply' }}" type="submit">{{ '차이를 확인했으며 내 계정으로 초안 교체' if draft else '내 계정으로 교정문 반영' }}</button>
+</form>{% endif %}{% endif %}
+{% else %}<p role="status">{{ review.message }}</p>{% endif %}
+</section>

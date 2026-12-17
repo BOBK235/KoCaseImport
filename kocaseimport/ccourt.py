@@ -1,5 +1,7 @@
 from __future__ import annotations
 from .resources import check_storage_lock
+from .http_data import bounded_json
+from . import limits
 
 from dataclasses import replace
 from heapq import heappop, heappush
@@ -28,7 +30,7 @@ class OfficialPDFClient:
 
     def download_pdf(self, meta: CaseMetadata, dest: Path) -> Path:
         from .resources import download_budget
-        with download_budget(self.cfg) as budget:
+        with download_budget(self.cfg, dest.parent) as budget:
             return self._download_pdf(meta, dest, budget)
 
     def _download_pdf(self, meta: CaseMetadata, dest: Path, budget: int) -> Path:
@@ -42,7 +44,12 @@ class OfficialPDFClient:
             for _ in range(6):
                 if not self._official(url):
                     raise CCourtError("비공식 도메인 또는 비HTTP(S) PDF 다운로드는 차단되었습니다.", code='pdf_address_blocked')
-                with self.s.get(url, stream=True, timeout=90, allow_redirects=False) as r:
+                service = 'court-pdf' if 'scourt.go.kr' in urlsplit(url).netloc else 'ccourt-pdf'
+                limits.cooldown(service)
+                with self.s.get(url, stream=True, timeout=(8, 30), allow_redirects=False) as r:
+                    if r.status_code == 429:
+                        limits.cooldown(service, r.headers.get('Retry-After','60'))
+                        raise limits.Busy('원문 서버 요청 제한', code='upstream_limit')
                     if r.status_code in {301, 302, 303, 307, 308}:
                         if not r.headers.get("Location"):
                             raise CCourtError("PDF 다운로드: 리디렉션 주소가 없습니다.", code='pdf_redirect')
@@ -71,6 +78,7 @@ class OfficialPDFClient:
                     if signature != b"%PDF-":
                         raise CCourtError("다운로드 응답이 PDF가 아닙니다. HTML 오류화면·XML·HWP는 업로드하지 않습니다.",
                                           code='pdf_not_pdf' if signature else 'pdf_empty')
+                check_storage_lock()
                 temporary.replace(dest)
                 return dest
             raise CCourtError("PDF 다운로드: 리디렉션 횟수를 초과했습니다.", code='pdf_redirect')
@@ -98,19 +106,21 @@ class CCourtClient(OfficialPDFClient):
 
     @staticmethod
     def _official(url: str) -> bool:
-        p = urlsplit(url)
-        return (p.scheme in {"https", "http"} and not p.username and not p.password
-                and is_official_ccourt_url(url))
+        return is_official_ccourt_url(url)
 
     def _json(self, url: str, params: dict, label: str) -> dict:
         # Request exception URLs can contain serviceKey; never propagate them.
         try:
-            with self.s.get(url, params=params, timeout=30, allow_redirects=False) as r:
+            limits.cooldown('ccourt')
+            with self.s.get(url, params=params, timeout=(8, 20), stream=True, allow_redirects=False) as r:
+                if r.status_code == 429:
+                    limits.cooldown('ccourt', r.headers.get('Retry-After','60'))
+                    raise limits.Busy('헌재 요청 제한', code='upstream_limit')
                 if r.status_code != 200:
                     raise CCourtError(f"{label}: HTTP {r.status_code}. 요청 주소와 접근 상태를 확인하세요.",
                                       code='lookup_http', http_status=r.status_code)
                 try:
-                    data = r.json()
+                    data = bounded_json(r)
                 except ValueError:
                     raise CCourtError(f"{label}: JSON 응답이 아닙니다. API 응답 형식을 확인하세요.") from None
         except requests.RequestException as exc:
@@ -136,7 +146,7 @@ class CCourtClient(OfficialPDFClient):
     def pdf_candidates(self, case_number: str, pdf_url_override: str = ""):
         case_number = normalize_case_number(case_number)
         if pdf_url_override and not self._official(pdf_url_override):
-            raise CCourtError("PDF URL override는 헌법재판소 공식 HTTP(S) 주소만 허용합니다.", code='pdf_address_blocked')
+            raise CCourtError("PDF URL override는 헌법재판소 공식 HTTPS PDF 주소만 허용합니다.", code='pdf_address_blocked')
         if bool(settings.ccourt_openapi_url) != bool(settings.ccourt_service_key):
             raise CCourtError("CCOURT_OPENAPI_URL과 CCOURT_SERVICE_KEY를 함께 설정하세요.", code='lookup_configuration')
         meta = (self._lookup_openapi(case_number) if settings.ccourt_openapi_url
@@ -279,6 +289,9 @@ class CCourtClient(OfficialPDFClient):
                 continue
             token = item.get("pdfFilePath")
             if isinstance(token, str) and token.strip():
+                if not isinstance(doc_id, str) or not re.fullmatch(r'[0-9]{1,20}_010[235]00', doc_id):
+                    errors.append(CCourtError('공식 문서 번호 확인 실패', code='case_mismatch'))
+                    continue
                 candidate = replace(meta, doc_id=doc_id,
                     pdf_url=self.ISEARCH_BASE + 'downloadEX.do?' + urlencode({'filePath': token}),
                     source_page_url=self.ISEARCH_BASE + 'view.do?' + urlencode({'idx': '00', 'docId': doc_id}),

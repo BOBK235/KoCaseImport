@@ -20,7 +20,12 @@ def seed_admissions(owner, kind, count, now):
                         [(f'{owner}-{kind}-{i}', owner, kind, now) for i in range(count)])
 
 
-def test_anonymous_traffic_and_login_starts_do_not_allocate_database_rows(env):
+def test_anonymous_traffic_and_login_starts_do_not_allocate_database_rows(env, monkeypatch):
+    # Spread clients over clock ticks without disabling the local surge guard.
+    from kocaseimport import limits
+    from itertools import count
+    ticks = count(100)
+    monkeypatch.setattr(limits, 'time', Mock(monotonic=lambda: next(ticks)))
     app, seen, _ = env
     for _ in range(20):
         client = app.test_client()
@@ -60,6 +65,8 @@ def test_copied_prelogin_cookie_cannot_replay_successful_state(env):
 def test_warning_at_80_reject_after_100_and_rolling_server_window(env, monkeypatch):
     app, _, _ = env
     clock = [time.time()]
+    from kocaseimport import limits
+    monkeypatch.setattr(limits, 'time', Mock(monotonic=lambda: clock[0]))
     monkeypatch.setattr(store.time, 'time', lambda: clock[0])
     alice = app.test_client(); login(alice, 'alice')
     seed_admissions('101', 'prepare', 79, clock[0])
@@ -67,11 +74,12 @@ def test_warning_at_80_reject_after_100_and_rolling_server_window(env, monkeypat
     job = enqueue(alice); store.update_job(job, status='failed')
     assert 'limit 경고' in alice.get('/jobs/'+job, base_url=BASE).text
     for _ in range(20):
+        clock[0] += 61
         job = enqueue(alice); store.update_job(job, status='failed')
     assert 'limit 도달' in alice.get('/', base_url=BASE).text
     before = len(store.list_jobs('101'))
     response = alice.post('/jobs', data={'csrf': csrf(alice), 'case_number': '2016헌나1'}, base_url=BASE)
-    assert response.status_code == 429 and response.headers['Retry-After'] == '86400'
+    assert response.status_code == 429 and int(response.headers['Retry-After']) == 86400 - 20*61
     assert len(store.list_jobs('101')) == before
     bob = app.test_client(); login(bob, 'bob'); enqueue(bob)
     assert store.quota_status('202')['prepare'] == 1

@@ -9,6 +9,7 @@ import requests
 from pypdf import PdfReader
 
 from .config import settings
+from . import limits
 from .errors import PublicJobError
 from .local_ocr import extract_page_text
 from .mediawiki import MediaWikiClient, MediaWikiError
@@ -50,8 +51,13 @@ class OCRClient:
                   'langs[]': [x.strip() for x in languages if x.strip()], 'uselang': 'ko'}
         deadline = time.monotonic() + max(1, min(settings.ocr_timeout, 120))
         try:
+            limits.cooldown('ocr')
+            limits.charge('ocr')
             with self.s.get(self.endpoint, params=params, stream=True, allow_redirects=False,
                             timeout=(10, max(1, min(settings.ocr_timeout, 120)))) as response:
+                if response.status_code == 429:
+                    limits.cooldown('ocr', response.headers.get('Retry-After','60'))
+                    raise PublicJobError(code='upstream_limit')
                 if response.status_code != 200:
                     raise RemoteOCRFailure('http_error')
                 raw = bytearray()
@@ -99,6 +105,7 @@ class OCRClient:
             logger(f'{number}/{page_count}: Wikimedia OCR 실패({reason}), PyOCR로 전환')
             wikisource._authorize()
             try:
+                limits.charge('ocr')
                 return self.ocr_local(pdf_path, number, wikisource._authorize)
             except PublicJobError as local_error:
                 raise PublicJobError(code=local_error.code, page_number=number) from None
@@ -112,6 +119,7 @@ class OCRClient:
         total_bytes = 0
         try:
             for number in range(1, page_count + 1):
+                limits.charge('pages')
                 wikisource._authorize()  # Stop revoked/expired or fenced jobs.
                 title = f'페이지:{filename}/{number}'
                 if wikisource.page_exists(title):

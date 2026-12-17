@@ -149,6 +149,9 @@ def revoke_auth(cfg, *, rotate=False, restored=False):
         con.execute('DELETE FROM web_sessions')
         con.execute("UPDATE oauth_grants SET token='',expires=CASE WHEN expires<? THEN expires ELSE ? END", (now+600, now+600))
         con.execute("UPDATE jobs SET status='failed',step='failed',error='auth_expired',updated_at=? WHERE status IN ('pending','running')", (now,))
+        if con.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='guard_reviews'").fetchone():
+            con.execute("DELETE FROM guard_reviews")
+            con.execute("UPDATE jobs SET status='failed',step='failed',error='auth_expired' WHERE status='confirm'")
         if rotate:
             for name, value in persistence.fingerprints(cfg).items():
                 _set(con, name, value)

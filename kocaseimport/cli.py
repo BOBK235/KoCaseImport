@@ -4,6 +4,7 @@ import argparse
 import json
 
 from .pipeline import Pipeline
+from .reviews import DraftPending
 
 
 def main() -> None:
@@ -20,6 +21,8 @@ def main() -> None:
     try:
         manifest = Pipeline().run(args.case_number, live=args.live, pdf_url_override=args.pdf_url,
                                   source=args.source, court=args.court)
+    except DraftPending:
+        p.error('기존 초안의 변경은 웹에서 차이를 확인하고 승인하세요.')
     except PublicJobError as error:
         failure = describe_failure({'code': error.code, **error.context})
         p.error(f"{failure['title']} · {failure['message']} {failure['action']}")

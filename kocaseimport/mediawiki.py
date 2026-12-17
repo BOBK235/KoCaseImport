@@ -7,6 +7,8 @@ from typing import Any
 import requests
 
 from .config import settings
+from . import limits
+from .http_data import bounded_json
 
 
 class MediaWikiError(RuntimeError):
@@ -62,14 +64,37 @@ class MediaWikiClient:
             raise MediaWikiError(f"MediaWiki 로그인 실패: {data}")
         self._logged_in = True
 
+    def _response(self, response):
+        try:
+            retry = response.headers.get('Retry-After', '60')
+            if response.status_code == 429 or (response.status_code == 503 and 'Retry-After' in response.headers):
+                limits.cooldown('wiki', retry)
+                raise limits.Busy('위키미디어 요청 제한', code='upstream_limit')
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise MediaWikiError('예상하지 못한 위키 응답입니다.')
+            try:
+                result = bounded_json(response, 8 << 20)
+            except (ValueError, RecursionError):
+                raise MediaWikiError('위키 응답 형식 또는 크기를 확인하세요.') from None
+            if not isinstance(result, dict):
+                raise MediaWikiError('위키 응답이 올바르지 않습니다.')
+            error = result.get('error')
+            if isinstance(error, dict) and error.get('code') in ('maxlag','ratelimited'):
+                limits.cooldown('wiki', retry)
+                raise limits.Busy('위키미디어 요청 제한', code='upstream_limit')
+            return result
+        finally:
+            response.close()
+
     def get(self, params: dict[str, Any]) -> dict[str, Any]:
         self._authorize()
         if self.token_provider is not None:
             params = {**params, "assert": "user"}
         params = {**params, "format": "json", "formatversion": 2}
-        r = self.s.get(self.api_url, params=params, timeout=60)
-        r.raise_for_status()
-        data = r.json()
+        limits.cooldown('wiki')
+        data = self._response(self.s.get(self.api_url, params=params, timeout=(8, 25),
+                                         allow_redirects=False, stream=True))
         if not isinstance(data, dict):
             raise MediaWikiError('MediaWiki API 응답 형식이 올바르지 않습니다.')
         if "error" in data:
@@ -82,9 +107,12 @@ class MediaWikiClient:
         if self.token_provider is not None:
             data = {**data, "assert": "user"}
         payload = {**data, "format": "json", "formatversion": 2}
-        r = self.s.post(self.api_url, data=payload, files=files, timeout=180)
-        r.raise_for_status()
-        result = r.json()
+        limits.cooldown('wiki')
+        if data.get('action') in ('edit','upload'):
+            payload['maxlag'] = 5
+            limits.charge('edits')
+        result = self._response(self.s.post(self.api_url, data=payload, files=files, timeout=(8, 90),
+                                             allow_redirects=False, stream=True))
         if "error" in result and not raw:
             error = result["error"]
             raise MediaWikiError(str(error), code=error.get("code", "") if isinstance(error, dict) else "")

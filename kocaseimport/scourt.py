@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from bs4 import BeautifulSoup
 import requests
 
+from . import limits
 from .ccourt import CCourtClient, OfficialPDFClient
 from .courts import (CONSTITUTIONAL, PREC_PAGE, SUPREME, canonical_court, document_url,
                      law_document_id)
@@ -151,9 +152,14 @@ class SupremeCourtClient(OfficialPDFClient):
     def _fetch(self, url, params=None):
         # Redirects must not carry the API credential to a different origin.
         try:
+            service = 'law' if url.startswith(LAW) else 'scourt'
+            limits.cooldown(service)
             deadline = time.monotonic() + 30
             with self.s.get(url, params=params, timeout=(8, 20), stream=True,
                             allow_redirects=False) as response:
+                if response.status_code == 429:
+                    limits.cooldown(service, response.headers.get('Retry-After','60'))
+                    raise limits.Busy('외부 요청 제한', code='upstream_limit')
                 if response.status_code != 200:
                     raise PublicJobError(code='lookup_http', http_status=response.status_code)
                 data = bytearray()

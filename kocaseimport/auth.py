@@ -108,10 +108,11 @@ def new_session(owner_id=None, username=None, auth_id=None):
 
 
 def _check_session_capacity(con, owner_id):
+    now = con.now()
     if (con.execute('SELECT COUNT(*) FROM web_sessions').fetchone()[0] >= settings.max_auth_records
             or con.execute('SELECT COUNT(*) FROM oauth_grants').fetchone()[0] >= settings.max_auth_records
-            or con.execute('SELECT COUNT(*) FROM oauth_grants WHERE owner_id=?', (owner_id,)).fetchone()[0] >= settings.max_user_sessions
-            or con.execute('SELECT COUNT(*) FROM web_sessions WHERE owner_id=?', (owner_id,)).fetchone()[0] >= settings.max_user_sessions):
+            or con.execute("SELECT COUNT(*) FROM oauth_grants WHERE owner_id=? AND token<>'' AND expires>?", (owner_id, now)).fetchone()[0] >= settings.max_user_sessions
+            or con.execute('SELECT COUNT(*) FROM web_sessions WHERE owner_id=? AND expires>?', (owner_id, now)).fetchone()[0] >= settings.max_user_sessions):
         raise AuthError('로그인 세션 한도에 도달했습니다. 잠시 후 다시 시도하세요.')
 
 
@@ -140,7 +141,7 @@ def _client():
     return OAuth2Session(settings.oauth_client_id, settings.oauth_client_secret,
                          redirect_uri=settings.oauth_redirect_uri,
                          token_endpoint_auth_method='client_secret_post',
-                         code_challenge_method='S256', default_timeout=30)
+                         code_challenge_method='S256', default_timeout=10)
 
 
 def begin_login():
@@ -161,7 +162,7 @@ def _valid_token(token):
 
 
 def complete_login(pending, state, code, previous_sid=None):
-    if not pending or not state or not code or len(state) > 256 or len(code) > 4096:
+    if not pending or not state or not state.isascii() or not code or len(state) > 256 or len(code) > 4096:
         raise AuthError('로그인 요청이 없습니다.')
     attempt = _decrypt(pending)
     age = time.time() - attempt['created']
@@ -180,7 +181,7 @@ def complete_login(pending, state, code, previous_sid=None):
                 redirect_uri=settings.oauth_redirect_uri))
         with requests.get(OAUTH_BASE + '/resource/profile',
                 headers={'Authorization': 'Bearer ' + token['access_token'], 'User-Agent': settings.user_agent},
-                timeout=30, allow_redirects=False) as response:
+                timeout=10, allow_redirects=False) as response:
             response.raise_for_status()
             profile = response.json()
         uid, name = str(profile.get('sub') or ''), profile.get('username')
@@ -196,7 +197,10 @@ def complete_login(pending, state, code, previous_sid=None):
         if con.execute('SELECT 1 FROM oauth_grants WHERE login_state=?', (state_hash,)).fetchone():
             raise AuthError('이미 사용된 로그인 요청입니다.')
         if previous_sid:
+            prev = con.execute('SELECT auth_id FROM web_sessions WHERE id=?', (_hash(previous_sid),)).fetchone()
             con.execute('DELETE FROM web_sessions WHERE id=?', (_hash(previous_sid),))
+            if prev:
+                _retire_grant(con, prev[0])
         _check_session_capacity(con, uid)
         expires = con.now() + SESSION_TTL
         con.execute("INSERT INTO oauth_grants(id,owner_id,username,token,expires,login_state) VALUES(?,?,?,?,?,?)",
@@ -204,6 +208,16 @@ def complete_login(pending, state, code, previous_sid=None):
         con.execute("INSERT INTO web_sessions(id,csrf,owner_id,username,auth_id,expires) VALUES(?,?,?,?,?,?)",
                     (_hash(sid), secrets.token_urlsafe(32), uid, name, grant_id, expires))
     return sid
+
+
+def _retire_grant(con, grant):
+    # Preserve grants still in use and keep consumed OAuth state until cookie expiry.
+    if (con.execute("SELECT 1 FROM web_sessions WHERE auth_id=? LIMIT 1", (grant,)).fetchone()
+            or con.execute("SELECT 1 FROM jobs WHERE auth_id=? AND status IN ('pending','running') LIMIT 1", (grant,)).fetchone()
+            or con.execute("SELECT 1 FROM guard_reviews WHERE auth_id=? AND state IN ('pending','running') LIMIT 1", (grant,)).fetchone()):
+        return
+    con.execute("UPDATE oauth_grants SET token='',expires=CASE WHEN expires<? THEN expires ELSE ? END WHERE id=?",
+                (con.now()+600, con.now()+600, grant))
 
 
 def cleanup_auth():
@@ -214,6 +228,15 @@ def cleanup_auth():
         con.bounded_delete('web_sessions', 'expires<=?', (now,), 500)
         con.bounded_delete('web_sessions', 'owner_id IS NULL', (), 500)
         con.bounded_delete('oauth_grants', 'expires<=?', (now,), 500)
+        # A replaced session may have been kept just for a queued job. Retire
+        # its grant once the job finishes, without reopening the login state.
+        rows = con.execute("""SELECT g.id FROM oauth_grants g WHERE g.token<>'' AND g.expires>?
+            AND NOT EXISTS (SELECT 1 FROM web_sessions s WHERE s.auth_id=g.id)
+            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.auth_id=g.id AND j.status IN ('pending','running'))
+            AND NOT EXISTS (SELECT 1 FROM guard_reviews r WHERE r.auth_id=g.id AND r.state IN ('pending','running'))
+            LIMIT 50""", (now,)).fetchall()
+        for row in rows:
+            _retire_grant(con, row[0])
 
 
 def _sqlite_access_token(auth_id, owner_id):

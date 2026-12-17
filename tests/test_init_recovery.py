@@ -14,6 +14,9 @@ def unfinished(cfg):
     # Synthetic fixture only: mimic committed 0.2.6 tables before key metadata.
     raw = database.mysql_connection(cfg)
     with raw.cursor() as cur:
+        # Reconstruct a pre-0.4.1 layout only in the disposable test database.
+        assert cfg.db_host == '127.0.0.1' and cfg.db_name.startswith('kocase__test_')
+        cur.execute('DROP TABLE guard_space,guard_reviews,guard_counts')
         cur.execute('DELETE FROM app_meta')
     raw.commit(); raw.close()
     (cfg.state_dir/'.storage-id').unlink()

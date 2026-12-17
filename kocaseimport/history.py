@@ -30,7 +30,9 @@ def _selection(con, ids, owner_id):
     ).fetchall()
     if len(rows) != len(ids):
         raise HistoryError('선택한 작업을 찾을 수 없습니다. 목록을 새로 고쳐 주세요.', 404)
-    if any(row['status'] not in {'done', 'failed', 'choice'} for row in rows):
+    if con.execute(f"SELECT 1 FROM guard_reviews WHERE state IN ('running','pending') AND job_id IN ({','.join('?' for _ in ids)})", ids).fetchone():
+        raise HistoryError('교정 대기 또는 실행 중인 작업은 삭제할 수 없습니다.', 409)
+    if any(row['status'] not in {'done', 'failed', 'choice', 'confirm'} for row in rows):
         raise HistoryError('대기·실행 중인 작업은 삭제할 수 없습니다. 작업이 끝난 뒤 다시 선택해 주세요.', 409)
     return [dict(row) for row in rows]
 
@@ -69,6 +71,8 @@ def delete_jobs(cfg, ids, *, owner_id, username):
                 root = cfg.work_dir.resolve()
                 for row in rows:
                     _remove_directory(root, row['id'])
+                con.executemany('DELETE FROM guard_space WHERE job_id=? AND owner_id=?', [(x, owner_id) for x in ids])
+                con.executemany('DELETE FROM guard_reviews WHERE job_id=? AND owner_id=?', [(x, owner_id) for x in ids])
                 con.executemany('DELETE FROM jobs WHERE id=? AND owner_id=?', [(x, owner_id) for x in ids])
                 # admissions intentionally survive: no case/PDF/details there,
                 # only the minimum rolling-24-hour quota ledger.

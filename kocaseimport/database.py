@@ -61,6 +61,8 @@ def validate_database(cfg):
         raise RuntimeError('TOOL_TOOLSDB_USER / TOOL_TOOLSDB_PASSWORD 또는 DB 접속 설정이 필요합니다.')
     if cfg.db_host == 'tools.db.svc.wikimedia.cloud' and not cfg.db_name.startswith(cfg.db_user + '__'):
         raise RuntimeError('ToolsDB 이름은 DB 접속 사용자와 두 개의 밑줄로 시작해야 합니다.')
+    if cfg.db_require_tls and (not cfg.db_ssl_ca or cfg.db_socket):
+        raise RuntimeError('DB TLS 강제 사용 시 인증된 CA 파일과 TCP 호스트가 필요합니다.')
     if cfg.db_host not in {'tools.db.svc.wikimedia.cloud', 'localhost', '127.0.0.1', '::1'} and not cfg.db_ssl_ca:
         raise RuntimeError('외부 DB에는 KOCASE_DB_SSL_CA를 통한 TLS 인증서 검증이 필요합니다.')
 
@@ -75,7 +77,18 @@ def mysql_connection(cfg, *, timeout=5, database=True):
         options['unix_socket'] = cfg.db_socket
     if cfg.db_ssl_ca:
         options.update(ssl_ca=cfg.db_ssl_ca, ssl_verify_cert=True, ssl_verify_identity=True)
-    return pymysql.connect(**options)
+    raw = pymysql.connect(**options)
+    if cfg.db_ssl_ca:
+        try:
+            with raw.cursor() as cursor:
+                cursor.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                status = cursor.fetchone()
+                if not status or not status[1]:
+                    raise ConfigurationError('DB TLS 연결을 확인할 수 없습니다.')
+        except BaseException:
+            raw.close()
+            raise
+    return raw
 
 
 class Row:
